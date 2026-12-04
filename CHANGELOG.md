@@ -1201,11 +1201,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `by_alias=None`, matching pydantic 2.14's signature. Guidance now comes from
   the original schema snapshot rather than generated property fields.
 
-- A streamed call no longer logs `approximate_cost: 0.0`. LiteLLM seeds a
-  stream's cost with a `0.0` placeholder and never prices the stream, so
+- A streamed call no longer logs `approximate_cost: 0.0`. LiteLLM versions
+  measured at the time left a stream's cost at a `0.0` placeholder, so
   `tool_llm_call_stream` recorded every paid turn as free, the value a cache
   hit records. Both streams now record `null`, as for any call whose cost the
   provider does not report.
+  Upstream follow-up (2026-12-04): [LiteLLM #55723](https://github.com/BerriAI/litellm/pull/55723)
+  merged on December 3 and closed [#49369](https://github.com/BerriAI/litellm/issues/49369),
+  updating the wrapper cost after full stream exhaustion. llmkit now prices
+  streams from raw usage (see the later stream-pricing entry above) and keeps
+  that compatibility path while its dependency floor permits affected versions.
 
 ## [0.13.0] — 2026-10-28
 

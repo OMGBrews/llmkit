@@ -619,8 +619,10 @@ async def _stream(request: WireRequest) -> AsyncGenerator[WireChunk | WireStream
         if normalized is not e:
             raise normalized from e
         raise
-    # Ignore the wrapper's response_cost: LiteLLM seeds it with a 0.0
-    # placeholder. Keep raw usage so cached-prompt details reach its calculator.
+    # Older supported LiteLLM versions leave response_cost at a 0.0 placeholder.
+    # Upstream PR #55723 fixes exhausted streams, but our floor predates it:
+    # https://github.com/BerriAI/litellm/pull/55723
+    # Keep raw usage so cached-prompt details reach its calculator.
     if usage is None:
         usage = getattr(stream, "usage", None)
     yield WireStreamEnd(

@@ -149,8 +149,11 @@ async def test_transport_falls_back_to_the_wrappers_usage(debits: list[int | Non
 
 
 async def test_the_wrappers_placeholder_cost_is_not_recorded(debits: list[int | None]) -> None:
-    """LiteLLM seeds the stream wrapper's ``response_cost`` with ``0.0`` and never
-    prices the stream; recording it would log a paid call as free."""
+    """Older supported LiteLLM versions leave ``response_cost`` at ``0.0``.
+
+    Keep covering that placeholder after upstream PR #55723 fixed exhausted
+    streams; the declared dependency floor still permits affected versions.
+    """
     stream = _FakeStream(
         [_FakeChunk(content="hi", finish_reason="stop"), _FakeChunk(usage=_FakeUsage(1, 2, 3))],
         usage=_FakeUsage(7, 8, 15),
