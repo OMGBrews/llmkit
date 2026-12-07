@@ -21,6 +21,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   retains its MCP-handler bypass so tool calls work without installing `mcp`
   on the new floor too.
 
+- **A temperature OpenRouter refuses is dropped again on LiteLLM 1.112.** When
+  an OpenRouter model has no endpoint that accepts a `temperature`, OpenRouter
+  answers 404 from its parameter filter and llmkit re-sends the request once
+  without it. llmkit recognised that 404 by the routing step named in the
+  exception text. LiteLLM 1.112 shortened the text to OpenRouter's message and
+  kept the step only on the exception's `body`, so the re-send stopped and the
+  call raised `NotFoundError` (`No endpoints found that can handle the
+  requested parameters`). llmkit now reads the step from either place. Earlier
+  LiteLLM releases are unaffected.
+
 - **A forked child writes its own logs.** A process forked after llmkit had
   logged a call, with `os.fork()` or a `multiprocessing` fork-context worker,
   inherited the parent's delivery state without its worker thread: its records
