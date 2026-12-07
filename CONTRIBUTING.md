@@ -19,9 +19,13 @@ Before opening a PR, run the four checks every code change needs:
 ```bash
 uv run ruff check .
 uv run ruff format --check .
-uv run basedpyright          # recommended tier, clean with no baseline
+uv run python scripts/typecheck.py          # recommended tier, clean with no baseline
 uv run pytest
 ```
+
+The type-check launcher selects the running Python explicitly, including when
+`UV_PROJECT_ENVIRONMENT` names a non-default environment. Keep type checks
+routed through it; plain basedpyright can discover a different `.venv`.
 
 The complete list — the dependency-floors and wheel smoke-test jobs CI adds, the
 documentation link check, the docs-only lane, and when a change also needs the

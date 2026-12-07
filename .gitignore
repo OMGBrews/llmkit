@@ -7,6 +7,7 @@ __pycache__/
 
 # Virtual env / uv
 .venv/
+.venv-linux
 uv.lock
 
 # Local LLM call logs (default LocalYamlLogSink output)

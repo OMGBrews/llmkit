@@ -2,7 +2,7 @@
 
 These fixes (``Message``, ``ReasoningEffort``) are typing-only — runtime is
 unchanged — so the real assertions live in the ``_typecheck_*`` bodies below
-and are verified by ``basedpyright`` (the ``uv run basedpyright`` gate), not by
+and are verified by ``basedpyright`` (the ``uv run python scripts/typecheck.py`` gate), not by
 executing them. Those helpers are never run: ``test_typecheck_helpers_exist``
 only references them (so they count as accessed and are analysed), while the
 type checker inspects their bodies. The collected ``test_*`` functions are the

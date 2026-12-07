@@ -2,8 +2,6 @@
   "include": ["src", "tests", "scripts"],
   "exclude": ["**/__pycache__"],
   "pythonVersion": "3.12",
-  "venvPath": ".",
-  "venv": ".venv",
   "typeCheckingMode": "recommended",
   "reportMissingTypeStubs": false,
   "reportMissingModuleSource": false,

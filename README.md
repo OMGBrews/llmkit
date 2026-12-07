@@ -2453,7 +2453,7 @@ Patching llmkit's private modules (`llmkit._litellm` and its functions) is unsup
 ```bash
 uv sync
 uv run ruff check . && uv run ruff format --check .
-uv run basedpyright          # recommended tier; clean with no baseline
+uv run python scripts/typecheck.py          # recommended tier; clean with no baseline
 uv run pytest
 ```
 
