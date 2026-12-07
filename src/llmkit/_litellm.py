@@ -1306,6 +1306,11 @@ def _schema_repair_retrying(repairs: int = DEFAULT_SCHEMA_REPAIRS) -> AsyncRetry
     :func:`acompletion_structured` re-raises
     :class:`~llmkit.exceptions.OutputLimitError` at the boundary.
 
+    An empty choice list likewise has no answer to repair. Instructor 1.18
+    can re-ask it where earlier versions crashed in the re-ask handler;
+    decline that parse error explicitly so the outer validation budget remains
+    its only retry budget on both versions.
+
     ``reraise=True`` matches instructor's own int path exactly. It changes only
     the cause chain, not whether instructor wraps: any non-``IncompleteOutput``
     exception escaping this loop — a declined transport/permanent error (**1**
@@ -1332,6 +1337,7 @@ def _schema_repair_retrying(repairs: int = DEFAULT_SCHEMA_REPAIRS) -> AsyncRetry
             lambda e: (
                 isinstance(e, REPAIRABLE_PARSE_ERRORS)
                 and not isinstance(e, IncompleteOutputException)
+                and not _is_no_choice_error(e, getattr(e, "raw_response", None))
             )
         ),
         reraise=True,
@@ -1559,7 +1565,7 @@ async def acompletion_structured[T: BaseModel](
             result = await client.chat.completions.create_with_completion(
                 model=litellm_model,
                 messages=messages,  # pyright: ignore[reportArgumentType]  # raw-llm — instructor over-strict ChatCompletionMessageParam
-                response_model=output_schema,
+                response_model=_strict_response_schema(output_schema),
                 # instructor's in-call schema-repair budget: ``schema_repairs``
                 # re-asks (one by default), and only for a genuine
                 # parse failure — never for a length truncation, a transport, or
@@ -1567,10 +1573,11 @@ async def acompletion_structured[T: BaseModel](
                 # call — tenacity retrying objects mutate iteration state. The
                 # cross-call transient/validation budgets live in llmkit.retry.
                 max_retries=_schema_repair_retrying(schema_repairs),
-                # Strict JSON validation, explicitly: llmkit's rule on every
-                # lane (structured, compose, cache hit, tool arguments), not
-                # an inherited instructor default.
-                strict=True,
+                # Instructor 1.18 also applies this flag to the outgoing
+                # schema. Wire strictness belongs to our provider/shape guard,
+                # while the response subclass enforces strict JSON validation
+                # independently, inside instructor's repair loop.
+                strict=False,
                 **{**request_kwargs, **({"timeout": timeout} if timeout is not None else {})},  # pyright: ignore[reportArgumentType]  # raw-llm — provider-owned credential/native kwargs
                 **({"max_tokens": max_tokens} if max_tokens is not None else {}),
                 # Gate temperature like max_tokens / reasoning_effort: a
@@ -1616,12 +1623,11 @@ async def acompletion_structured[T: BaseModel](
             # which the TPM limiter is debited and the call log records.
             failed_usage = _wire_usage(last_completion)
             failed_cost = _response_cost(last_completion)
-            if _is_no_choice_crash(cause, last_completion):
+            if _is_no_choice_error(cause, last_completion):
                 slot.record_tokens(failed_usage.debit())
-                # instructor raised its repairable "No choices" parse error,
-                # then its own repair step crashed indexing the empty choice
-                # list. That is a parse failure with no answer, not a
-                # permanent provider error.
+                # A missing answer spends only the outer validation budget.
+                # Older instructor versions crash while preparing its re-ask;
+                # newer ones expose the parse error we explicitly decline.
                 raise StructuredOutputError(
                     f"structured answer for {output_schema.__name__} failed validation: "
                     + "the provider returned no choices",
@@ -1705,14 +1711,54 @@ def paid_completion_spend(
     return usage.counts(), _response_cost(completion)
 
 
-def _is_no_choice_crash(cause: BaseException, last_completion: object) -> bool:
-    """Whether *cause* is instructor's repair step crashing on an empty choice list."""
-    if not isinstance(cause, IndexError):
+def _is_no_choice_error(cause: BaseException, last_completion: object) -> bool:
+    """Recognize current empty-choice parse errors and the older re-ask crash."""
+    if not isinstance(cause, (IndexError, ResponseParsingError)):
         return False
-    if isinstance(cause.__context__, ResponseParsingError):
+    if isinstance(cause, IndexError) and isinstance(cause.__context__, ResponseParsingError):
         return True
     choices = getattr(last_completion, "choices", None)
     return isinstance(choices, Sequence) and not choices
+
+
+def _strict_response_schema[T: BaseModel](output_schema: type[T]) -> type[T]:
+    """Keep JSON validation strict without enabling instructor's wire rewrite.
+
+    Instructor 1.18 uses its ``strict`` option for both Pydantic validation and
+    wire-schema normalization. The latter rejects arbitrary objects and closes
+    open nested objects before our selective provider guard can inspect them.
+    Give it a private subclass which validates through the caller's original
+    schema with strict JSON rules regardless of that option. This runs inside
+    its normal parsing/repair loop, so lax-only data still earns a repair.
+
+    The original class is never patched; concurrent calls and cache decoding
+    keep their own schema. Instructor may subclass this adapter again, but the
+    method deliberately delegates to the original class, preserving its custom
+    validators, root-model behavior, and input semantics across both versions.
+    """
+
+    def validate_json(
+        _cls: type[BaseModel],
+        json_data: str | bytes | bytearray,
+        *,
+        context: object | None = None,
+        **_kwargs: object,
+    ) -> T:
+        return output_schema.model_validate_json(json_data, strict=True, context=context)
+
+    # type() cannot express that its dynamic base is precisely T.
+    return cast(
+        "type[T]",
+        type(
+            output_schema.__name__,
+            (output_schema,),
+            {
+                "__module__": output_schema.__module__,
+                "__doc__": output_schema.__doc__,
+                "model_validate_json": classmethod(validate_json),
+            },
+        ),
+    )
 
 
 def _completion_text(completion: object) -> str | None:
@@ -1735,8 +1781,8 @@ def _completion_text(completion: object) -> str | None:
 def _as_output_schema[T: BaseModel](parsed: object, output_schema: type[T], text: str) -> T:
     """The answer as an instance of *output_schema*, validated once from *text*.
 
-    instructor validates the answer into a subclass it generates from the
-    schema, to drive its repair re-ask. The instance returned is built by
+    instructor validates the answer through a response-model subclass to
+    drive its repair re-ask. The instance returned is built by
     validating the same answer *text* once, strictly, into the caller's own
     class: the step a cache hit takes, so a paid answer and its hit agree by
     construction. Nothing instructor produced is serialized and validated
