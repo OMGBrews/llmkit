@@ -3,7 +3,7 @@
 These inputs are deliberately neutral: a fixed message, no structured error
 body and empty headers. They measure dependency mapping, not errors observed
 from live providers. The fixtures were measured on LiteLLM 1.106.6 / OpenAI
-2.54.0 and the floors LiteLLM 1.104.0 / OpenAI 2.20.0, both with instructor
+2.54.0 and the then-floors LiteLLM 1.104.0 / OpenAI 2.20.0, both with instructor
 1.17.0. LiteLLM 1.112.0 changes five OpenAI-compatible 403 routes from
 APIError to PermissionDeniedError. Each version still has one exact expected
 type and status, and every 403 remains excluded from transport retries.

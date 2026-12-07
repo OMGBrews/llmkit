@@ -583,7 +583,7 @@ LLM_TOOL_ERRORS: tuple[type[Exception], ...] = (ToolArgumentError,)
 #   - ``ValidationError``       — pydantic rejected the parse
 #   - ``JSONDecodeError``       — the response wasn't valid JSON
 #   - ``AsyncValidationError``  — an async field validator rejected the parse.
-#     Unreachable on the supported instructor range (1.17.x): instructor never
+#     Unreachable on the supported instructor range: instructor never
 #     runs async validators, and llmkit refuses a schema that declares one with
 #     :class:`UnsupportedSchemaError` before any request. Kept so this set keeps
 #     mirroring instructor's own parse-error set.
@@ -792,7 +792,7 @@ def underlying_provider_error(exc: BaseException) -> BaseException:
     can't tell the retry layer which budget the failure belongs to, so this
     returns the wrapped root error for the caller to classify.
 
-    The wrap shape on the supported instructor 1.17.x (unchanged since 1.15):
+    The wrap shape measured on instructor 1.17.0 and 1.18.0:
     ``args[0]`` is always the
     message ``str`` (never the exception), and the root error rides
     ``__cause__`` **raw**. instructor's blanket

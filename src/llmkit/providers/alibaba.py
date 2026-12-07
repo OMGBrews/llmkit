@@ -29,7 +29,7 @@ class AlibabaProvider(BaseProvider):
     ``qwencloud/`` route, on a first-party key. The default model is
     ``qwen3.7-plus``. It reasons by default.
 
-    Measured live on 2026-11-14 against litellm 1.104.0 (the floor), 1.106.6 and
+    Measured live on 2026-11-14 against litellm 1.104.0 (the then-floor), 1.106.6 and
     1.109.1, with instructor 1.17.0, on the default model unless stated:
 
     * **Structured output** is pinned to ``instructor.Mode.JSON_SCHEMA`` without

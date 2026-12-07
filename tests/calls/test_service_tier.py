@@ -619,7 +619,7 @@ async def test_real_litellm_buffered_openai_response_records_its_tier() -> None:
 
 @pytest.mark.parametrize(
     ("tier_on", "served"),
-    # Measured at LiteLLM 1.109.1 and at the 1.104.0 floor: both copy a content
+    # Measured at LiteLLM 1.109.1 and at the then-floor 1.104.0: both copy a content
     # frame's ``service_tier`` onto the chunk, and neither delivers one that
     # only the final usage frame reports.
     [("every_frame", "default"), ("usage_frame_only", None)],
