@@ -20,10 +20,10 @@ These tests pin three seams (the call-surface ones through an
 * the default (neither keyword nor ``options`` value) resolves to ``None`` and
   reaches the request with no ``temperature`` key on every shipped provider.
 
-On Gemini 3+ the wire result additionally depends on LiteLLM, which re-injects
-``temperature = 1.0`` when the key is absent; that is asserted (and fixed) by
-the follow-up task ``contribute-and-consume-litellm-gemini-3-temperature-fix``,
-not here.
+On Gemini 3+ the wire result additionally depends on LiteLLM.
+``tests/providers/test_gemini_sampling.py`` asserts that the supported dependency
+preserves omitted sampling fields through its real request-body transformation
+on both direct Gemini routes.
 """
 
 from __future__ import annotations

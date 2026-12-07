@@ -8,6 +8,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Structured calls retain their validation contract with Instructor 1.18.**
+  Request schema preparation remains independent of strict local JSON parsing,
+  so open objects and mapping schemas are preserved without allowing type
+  coercion in answers. Empty-choice responses stop in-call repairs and retain
+  usage from earlier repair attempts before the outer validation budget applies.
+
+- **Default Gemini 3 requests no longer acquire a sampling temperature.**
+  The LiteLLM minimum is now `1.108.0`, which removes the injected
+  `temperature: 1.0` when callers omit it. Both Google AI Studio and Vertex AI
+  preserve absent sampling fields through request-body transformation. llmkit
+  retains its MCP-handler bypass so tool calls work without installing `mcp`
+  on the new floor too.
+
 - **A forked child writes its own logs.** A process forked after llmkit had
   logged a call, with `os.fork()` or a `multiprocessing` fork-context worker,
   inherited the parent's delivery state without its worker thread: its records

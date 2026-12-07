@@ -152,7 +152,7 @@ class AnthropicProvider(BaseProvider):
         forwarded. ``"flex"`` and any other value are refused: Anthropic has no
         such tier, and LiteLLM would refuse or drop it. A tier is also refused
         when the installed LiteLLM does not list ``service_tier`` among the
-        Anthropic route's parameters (the declared floor, 1.104.0, does not):
+        Anthropic route's parameters:
         it would refuse the request, or drop the tier under a global
         ``litellm.drop_params``.
         """

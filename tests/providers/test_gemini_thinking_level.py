@@ -6,7 +6,7 @@ Google has announced that its upcoming Gemini models will reject a request carry
 providers send LiteLLM's portable ``reasoning_effort``, and LiteLLM picks the field by parsing the
 model name in ``VertexGeminiConfig._is_gemini_3_or_newer``. Before LiteLLM 1.104.0 that was the
 substring test ``"gemini-3" in model``, so a ``gemini-4-*`` id fell through to ``thinkingBudget``.
-1.104.0 instead excludes only the 1.x/2.x/exp/legacy names, which is why it is llmkit's floor: the
+1.104.0 instead excludes only the 1.x/2.x/exp/legacy names; llmkit's floor includes that fix. The
 ``gemini-4-flash`` cases below fail on 1.99.0.
 
 Each case drives the real provider's ``reasoning_kwargs`` output through the
@@ -21,9 +21,8 @@ see ``thinkingBudget`` at all.
 ``test_gemini_tool_schema_transport.py`` does: an ``ImportError`` after an
 upgrade is a rename to follow, not evidence that the guarantee broke.
 
-``generationConfig.temperature`` is deliberately not asserted: LiteLLM injects
-``1.0`` for Gemini 3 when it is absent, which the follow-up task
-``contribute-and-consume-litellm-gemini-3-temperature-fix`` removes upstream.
+``test_gemini_sampling.py`` separately asserts that omitted sampling fields
+remain absent through this transformation on both direct Gemini routes.
 """
 
 from __future__ import annotations

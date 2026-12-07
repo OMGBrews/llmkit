@@ -53,7 +53,7 @@ def is_gemini_3_or_newer_direct(model: str) -> bool:
     decision matches the transform that will run, including on ids such as
     ``learnlm-*`` that it counts as Gemini 3. Only meaningful for a model that
     reaches the Gemini transform (the Google route, and Vertex's Gemini ids).
-    LiteLLM 1.104.0, llmkit's floor, names the same static method
+    LiteLLM 1.104.0, llmkit's former floor, names the same static method
     ``_is_gemini_3_or_newer``; it is used only when the public name is absent.
     """
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
