@@ -348,6 +348,38 @@ async def test_a_failed_parse_is_debited_and_recorded_with_what_it_cost(
     assert record.approximate_cost == 0.001
 
 
+async def test_empty_choices_stop_a_repair_without_losing_prior_usage() -> None:
+    """An empty repair response ends the attempt even with another repair available."""
+    replies = iter(
+        [
+            Reply.text("not json", usage=TokenUsage(3, 2, 5), cost=0.001),
+            Reply(no_choice=True, usage=TokenUsage(4, 2, 6), cost=0.002),
+        ]
+    )
+    debits: list[int | None] = []
+
+    def acquire(_name: str) -> AbstractAsyncContextManager[MagicMock]:
+        return _debits_into(debits)
+
+    with (
+        patch("llmkit._litellm.GlobalRateLimiter.acquire_async", acquire),
+        install(lambda _request: next(replies)) as fake,
+        capture_llm_records() as records,
+        pytest.raises(StructuredOutputError, match="no choices") as caught,
+    ):
+        _ = await structured_llm_call(
+            "q", _Positive, feature="f", retry=NO_RETRY, provider=_PROVIDER, schema_repairs=2
+        )
+    assert [request.repair for request in fake.requests] == [False, True]
+    assert debits == [11]
+    assert caught.value.usage is not None
+    assert caught.value.usage.counts() == (7, 4, 11)
+    assert caught.value.approximate_cost == 0.002
+    [record] = records
+    assert record.usage == {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11}
+    assert record.approximate_cost == 0.002
+
+
 async def test_a_paid_parse_failure_is_accounted_when_the_repair_fails_on_transport() -> None:
     """A malformed answer whose repair re-ask then fails on transport still
     paid for the first completion: it is debited and recorded, while the error
