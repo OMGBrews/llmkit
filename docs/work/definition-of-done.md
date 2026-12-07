@@ -55,7 +55,7 @@ siblings), and `ci-ok` succeeds only when every CI job does.
   - Evidence state: available
   - CI status: `check (…)` matrix cells, `ci-ok`
 - **Types**
-  - Command: `uv run basedpyright`
+  - Command: `uv run python scripts/typecheck.py`
   - Pass condition: 0 errors, 0 warnings. The `recommended` tier runs with no baseline, so
     any new finding fails.
   - Applies to: every change outside the docs-only surface.

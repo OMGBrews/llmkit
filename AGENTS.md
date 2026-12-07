@@ -52,7 +52,7 @@ and the docs-only lane. The four every code change needs:
 ```bash
 uv run ruff check .
 uv run ruff format --check .
-uv run basedpyright
+uv run python scripts/typecheck.py
 uv run pytest
 ```
 
