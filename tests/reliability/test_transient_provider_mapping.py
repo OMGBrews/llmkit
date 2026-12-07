@@ -4,19 +4,22 @@ These inputs are deliberately neutral: a fixed message, no structured error
 body and empty headers. They measure dependency mapping, not errors observed
 from live providers. The fixtures were measured on LiteLLM 1.106.6 / OpenAI
 2.54.0 and the floors LiteLLM 1.104.0 / OpenAI 2.20.0, both with instructor
-1.17.0. These two resolutions map every fixture identically; future differences
-must be measured rather than silently weakening the expected types or statuses.
+1.17.0. LiteLLM 1.112.0 changes five OpenAI-compatible 403 routes from
+APIError to PermissionDeniedError. Each version still has one exact expected
+type and status, and every 403 remains excluded from transport retries.
 """
 
 from __future__ import annotations
 
 import socket
 from dataclasses import dataclass
+from importlib.metadata import version
 from typing import Literal, Never, Protocol, cast
 
 import httpx
 import openai
 import pytest
+from packaging.version import Version
 
 from llmkit import Provider, ServiceUnavailableError, TransientProviderError
 from llmkit.exceptions import LLM_TRANSPORT_ERRORS, normalize_transient_provider_error
@@ -81,6 +84,18 @@ _OVERRIDES: dict[Provider, dict[int, _Mapping]] = {
     },
     Provider.OLLAMA: {403: _Mapping("PermissionDeniedError", 403, "excluded")},
 }
+# LiteLLM's real _map_openai_exception gained an explicit 403 branch in
+# 1.112.0. OpenRouter has its own mapper and retains APIError for this fixture.
+# Compare versions, never the observed exception, so a mapping regression
+# cannot choose its own passing expectation.
+_OPENAI_403_ROUTES = {
+    Provider.OPENAI,
+    Provider.DEEPSEEK,
+    Provider.CEREBRAS,
+    Provider.MOONSHOT,
+    Provider.ALIBABA,
+}
+_PERMISSION_DENIED_403 = Version(version("litellm")) >= Version("1.112.0")
 _CASES = [(provider, status) for provider in _ROUTES for status in _STATUSES]
 
 
@@ -162,6 +177,8 @@ def test_native_mapping_and_normalization(
         mapped = error
     assert isinstance(mapped, Exception)
     expected = _OVERRIDES.get(provider, {}).get(status, _COMMON[status])
+    if status == 403 and provider in _OPENAI_403_ROUTES and _PERMISSION_DENIED_403:
+        expected = _Mapping("PermissionDeniedError", 403, "excluded")
     assert (type(mapped).__module__, type(mapped).__name__) == (
         "litellm.exceptions",
         expected.name,

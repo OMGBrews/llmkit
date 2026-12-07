@@ -28,10 +28,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import litellm
 import pytest
+from pydantic import ValidationError
 
 from llmkit import Provider, _litellm, make_provider
 from llmkit import calls as llm_calls
@@ -101,18 +103,19 @@ def test_structured_request_disables_parallel_tool_calls_only_on_claude_routes(
 
 
 @pytest.mark.parametrize("provider_enum", list(Provider))
-def test_structured_request_asks_instructor_for_strict_validation_explicitly(
+def test_structured_request_enforces_strict_validation_independently_of_wire_strictness(
     provider_enum: Provider,
 ) -> None:
-    """Strict JSON validation is llmkit's rule, passed explicitly on every route.
-
-    instructor 1.17 also defaults ``strict`` to ``True``; this pins the
-    argument itself, so a change to instructor's default cannot loosen the
-    structured lane without failing here.
-    """
+    """Every route rejects coercible data even with Instructor wire strictness off."""
     seen = _capture_structured_request(_PROVIDER_BUILDERS[provider_enum]())
 
-    assert seen["strict"] is True
+    assert seen["strict"] is False
+    schema = cast("type[OkSchema]", seen["response_model"])
+    assert issubclass(schema, OkSchema)
+    with pytest.raises(ValidationError) as caught:
+        _ = schema.model_validate_json('{"ok":"true"}', strict=False)
+    assert caught.value.errors()[0]["type"] == "bool_type"
+    assert schema.model_validate_json('{"ok":true}', strict=False).ok is True
 
 
 def _ok_response() -> litellm.ModelResponse:
