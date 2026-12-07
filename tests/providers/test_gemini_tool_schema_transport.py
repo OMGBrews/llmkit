@@ -31,6 +31,7 @@ accepts.
 from __future__ import annotations
 
 import enum
+from collections.abc import Callable
 from typing import cast
 
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
@@ -62,14 +63,17 @@ class _ForecastArgs(BaseModel):
 def _map_to_gemini(*tools: ToolDefinition) -> list[dict[str, object]]:
     """Return the ``function_declarations`` LiteLLM would put on the wire."""
     # raw-llm: `_map_function` is the real tool path and has no public
-    # equivalent; its signature is loosely typed (`List[dict]` in, a TypedDict
-    # with no required keys out), so the boundary is cast once, here. A rename
+    # equivalent. Its annotations differ across supported LiteLLM versions;
+    # resolve the private callable at one explicit typed boundary rather than
+    # suppressing a warning that newer releases no longer produce. A rename
     # upstream is a rename to follow — see the module docstring.
+    map_function = cast(
+        "Callable[[list[dict[str, object]], dict[str, object]], object]",
+        getattr(VertexGeminiConfig(), "_map_function"),
+    )
     mapped = cast(
         "list[dict[str, object]]",
-        VertexGeminiConfig()._map_function(  # pyright: ignore[reportUnknownMemberType]
-            [tool.to_litellm() for tool in tools], {}
-        ),
+        map_function([tool.to_litellm() for tool in tools], {}),
     )
     assert len(mapped) == 1, mapped
     return cast("list[dict[str, object]]", mapped[0]["function_declarations"])
