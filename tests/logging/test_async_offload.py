@@ -135,36 +135,37 @@ async def test_completed_and_abandoned_tool_streams_write_off_loop() -> None:
 
 @pytest.mark.asyncio
 async def test_loop_stays_responsive_during_a_slow_write() -> None:
-    """A slow sink write no longer stalls the loop: a heartbeat task keeps
-    ticking while the write blocks its worker thread."""
+    """The event loop can release a sink while its worker is still blocked."""
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    released_while_writing: list[bool] = []
 
     class _SlowSink:
         def write(self, record: LLMCallRecord) -> None:  # pyright: ignore[reportUnusedParameter]  # test-helper — record is intentionally ignored
-            import time
+            _ = loop.call_soon_threadsafe(started.set)
+            released_while_writing.append(release.wait(timeout=5))
 
-            time.sleep(0.15)
-
-    ticks = [0]
-    stop = asyncio.Event()
-
-    async def _heartbeat() -> None:
-        while not stop.is_set():
-            ticks[0] += 1
-            await asyncio.sleep(0.01)
+    async def _release_from_loop() -> None:
+        _ = await asyncio.wait_for(started.wait(), timeout=5)
+        release.set()
 
     configure_llm_logging(_SlowSink())
+    beat = asyncio.create_task(_release_from_loop())
     try:
         with install(lambda _request: Reply.json(OkSchema(ok=True))):
-            beat = asyncio.create_task(_heartbeat())
             _ = await llm_calls.structured_llm_call("hi", OkSchema, feature="test")
-            stop.set()
             await beat
             assert await flush_llm_logs_async()
     finally:
+        release.set()
+        if not beat.done():
+            _ = beat.cancel()
+        _ = await asyncio.gather(beat, return_exceptions=True)
         configure_llm_logging(LocalYamlLogSink())
-    # The call waits at most 100 ms while this sink needs 150 ms; the
-    # heartbeat progresses during that wait and explicit flush observes completion.
-    assert ticks[0] >= 7
+    # An on-loop write times out before the loop can release it. The timeout
+    # only bounds a broken implementation; no scheduler tick rate is assumed.
+    assert released_while_writing == [True]
 
 
 @pytest.mark.asyncio
