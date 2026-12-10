@@ -269,7 +269,7 @@ def test_no_choice_cannot_claim_a_native_reason() -> None:
 @pytest.mark.parametrize("route", ["openai", "gemini"])
 async def test_provider_transform_native_survives_to_public_error(route: str) -> None:
     if route == "openai":
-        choices = OpenAIGPTConfig()._transform_choices(  # pyright: ignore[reportUnknownMemberType]  # raw-llm — untyped provider transform under test
+        choices = OpenAIGPTConfig()._transform_choices(  # raw-llm: provider transform under test
             [
                 cast(
                     "OpenAIChatCompletionChoices",

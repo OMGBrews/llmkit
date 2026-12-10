@@ -190,12 +190,7 @@ def _gemini_params(model: str, effort: str) -> dict[str, object]:
 
 def _ollama_params(model: str, effort: str) -> dict[str, object]:
     # raw-llm: as above, for LiteLLM's Ollama transform.
-    return cast(
-        "dict[str, object]",
-        OllamaChatConfig().map_openai_params(  # pyright: ignore[reportUnknownMemberType]
-            {"reasoning_effort": effort}, {}, model, False
-        ),
-    )
+    return OllamaChatConfig().map_openai_params({"reasoning_effort": effort}, {}, model, False)
 
 
 def _assert_litellm_turns_thinking_off(member: Provider, model: str) -> None:
