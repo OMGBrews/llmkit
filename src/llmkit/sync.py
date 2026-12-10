@@ -970,6 +970,54 @@ def _detach_logging_worker() -> None:
         _detached_workers.append(detached)
 
 
+# LiteLLM 1.113 fetches its model cost map on a background thread at import and
+# registers a fork hook that starts the fetch again in a child forked before it
+# finished. That fetch runs in native code on a new thread while the child is
+# still coming up: measured on macOS, such a child crashed (SIGSEGV, SIGTRAP)
+# or hung, and its normal exit waits for the fetch without a bound. The holder
+# class keeps the refreshes in flight in ``current``; hiding them across the
+# fork leaves LiteLLM's child hook nothing to restart. Older LiteLLM has no
+# such module, and then there is nothing to hide.
+_COST_MAP_MODULE = "litellm.litellm_core_utils.get_model_cost_map"
+_COST_MAP_REFRESH_HOLDER = "_RunningRefreshes"
+
+# The refreshes hidden for the fork in progress, with the holder they came
+# from, until the parent puts them back.
+_hidden_cost_map_refreshes: list[tuple[object, tuple[object, ...]]] = []
+
+
+def _hide_cost_map_refreshes() -> None:
+    """Before a fork, hide LiteLLM's in-flight cost-map refreshes from the child.
+
+    The child then keeps the cost map the parent had at the fork, the bundled
+    one if the parent's refresh had not finished, and starts no fetch of its
+    own. Best-effort, as the logging-worker detach is: any failure is
+    swallowed, and LiteLLM then behaves as it would without llmkit.
+    """
+    with contextlib.suppress(BaseException):
+        module = sys.modules.get(_COST_MAP_MODULE)
+        holder: object = getattr(module, _COST_MAP_REFRESH_HOLDER, None)
+        current: object = getattr(holder, "current", None)
+        if not isinstance(current, tuple) or not current:
+            return
+        setattr(holder, "current", ())  # noqa: B010  # a name on LiteLLM's private class
+        _hidden_cost_map_refreshes.append((holder, cast("tuple[object, ...]", current)))
+
+
+def _restore_cost_map_refreshes() -> None:
+    """After a fork, give the parent its in-flight cost-map refreshes back.
+
+    A refresh another parent thread started during the fork is kept after
+    them.
+    """
+    with contextlib.suppress(BaseException):
+        while _hidden_cost_map_refreshes:
+            holder, hidden = _hidden_cost_map_refreshes.pop()
+            started: object = getattr(holder, "current", ())
+            later = cast("tuple[object, ...]", started) if isinstance(started, tuple) else ()
+            setattr(holder, "current", (*hidden, *later))  # noqa: B010  # a name on LiteLLM's private class
+
+
 def _reset_after_fork() -> None:
     """Give a forked child its own sync loop, started on its first sync call.
 
@@ -991,12 +1039,18 @@ def _reset_after_fork() -> None:
     _thread = None
     _stop_requested = None
     _detach_logging_worker()
+    # The parent's refreshes stay hidden here: they are the parent's to finish.
+    _hidden_cost_map_refreshes.clear()
 
 
 # Registered once, at import. Each llmkit subsystem registers its own child-side
 # hook; none reads state another writes, so their order does not matter.
 if sys.platform != "win32":
-    os.register_at_fork(after_in_child=_reset_after_fork)
+    os.register_at_fork(
+        before=_hide_cost_map_refreshes,
+        after_in_parent=_restore_cost_map_refreshes,
+        after_in_child=_reset_after_fork,
+    )
 
 
 def _check_wait(value: object) -> float | None:
