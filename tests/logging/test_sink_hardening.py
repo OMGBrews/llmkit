@@ -1109,12 +1109,12 @@ def test_index_lines_from_concurrent_processes_stay_whole(tmp_path: Path) -> Non
             labels.append(cast("dict[str, str]", json.loads(line))["label"])
         except (ValueError, KeyError, TypeError):
             torn.append(line)
-    assert torn == []
     expected = sorted(
         f"w{writer}-{number}" for writer in range(_WRITERS) for number in range(_RECORDS_PER_WRITER)
     )
-    assert sorted(labels) == expected
+    missing = sorted(set(expected) - set(labels))
     assert len(list(log_dir.glob("*.yaml"))) == len(expected)
+    assert (torn, missing, len(labels)) == ([], [], len(expected))
 
 
 def test_index_rotates_while_another_writer_holds_it_open(tmp_path: Path) -> None:
