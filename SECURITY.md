@@ -56,7 +56,11 @@ network service. The most security-relevant surfaces are:
   current directory, that the current directory is unavailable: records can
   then leave the project tree. The same `0o700` and `0o600`
   creation modes apply there, no `.gitignore` is seeded, and the directory
-  is shared with every other process that logs there. Set `LLMKIT_LOG_DIR`
+  is shared with every other process that logs there. On Windows, processes
+  writing to one directory at the same moment can overwrite each other's
+  `index.jsonl` lines (the per-call YAML files are unaffected), so do not
+  treat a shared index there as a complete record of calls; see
+  [retention](README.md#retention-bounded-by-default). Set `LLMKIT_LOG_DIR`
   or pass `log_dir=` to keep records in a location you chose; those never
   fall back.
 - **Log retention** defaults to 30 days, with best-effort cleanup after

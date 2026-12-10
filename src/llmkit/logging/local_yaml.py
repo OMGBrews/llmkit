@@ -1037,7 +1037,10 @@ class LocalYamlLogSink:
         on a non-numeric ``duration_ms``) — those must not escape here, where
         they would discard the per-call YAML path that was already written.
         A single ``write`` of a sub-4KB line under ``O_APPEND`` is atomic on
-        POSIX, so concurrent calls don't interleave lines.
+        POSIX, so concurrent calls don't interleave lines. Windows appends by
+        seeking to the end and then writing, so processes sharing a directory
+        can overwrite each other's lines there (measured: one line in 240
+        lost, a blank line left in its place).
 
         The line carries only the cross-call triage fields, ``cache_hit`` and a
         stream's ``first_chunk_ms`` and the served service tier among them;
@@ -1166,7 +1169,10 @@ class LocalYamlLogSink:
         Rotation renames the active index with :func:`os.replace` — atomic on
         POSIX, and a concurrent writer holding the old file descriptor simply
         finishes its ``O_APPEND`` line into the rotated file, so no index line
-        is ever torn or lost. A file vanishing mid-scan (a concurrent prune, a
+        is ever torn or lost. Windows refuses the rename while another handle
+        has the index open: that pass reports a ``PermissionError`` as a
+        housekeeping failure, the index keeps every line, and the next pass
+        tries again. A file vanishing mid-scan (a concurrent prune, a
         manual cleanup) is skipped, not an error, and so is an index another
         process rotated between the size check and the rename.
         """
