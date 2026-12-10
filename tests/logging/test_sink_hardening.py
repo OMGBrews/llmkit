@@ -38,6 +38,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -57,7 +58,7 @@ from llmkit import (
 )
 from llmkit.capture import record_call
 from llmkit.logging import INDEX_FILENAME, write_llm_log
-from llmkit.logging._paths import is_prunable_name
+from llmkit.logging._paths import is_prunable_name, open_private
 from tests._support import make_record as _record
 
 _POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="permission bits are POSIX-only")
@@ -1019,3 +1020,150 @@ def test_lone_surrogate_keeps_record_and_index_line(tmp_path: Path, field: str) 
     assert entry["file"] == path.name
     if field != "prompt":
         assert entry[field] == value
+
+
+# 8. A directory shared by several writers, on every platform.
+#
+# The index and rotation promises were written against POSIX semantics, so
+# these run unskipped in every CI cell: a platform that behaves differently
+# fails its cell instead of going unmeasured.
+
+_ROOT = Path(__file__).resolve().parents[2]
+_WRITERS = 4
+_RECORDS_PER_WRITER = 60
+
+# One writer process: signals it has imported everything, waits for the shared
+# start signal so the writers overlap, then writes its records.
+_WRITER = r"""
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from llmkit import LocalYamlLogSink
+from tests._support import make_record
+
+log_dir, gate_dir, writer, count = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+sink = LocalYamlLogSink(log_dir, retention_days=None, max_index_bytes=None)
+(gate_dir / f"ready-{writer}").touch()
+deadline = time.monotonic() + 60
+while not (gate_dir / "go").exists():
+    if time.monotonic() > deadline:
+        raise SystemExit("start signal never came")
+    time.sleep(0.001)
+for number in range(count):
+    if sink.write_returning_path(make_record(label=f"w{writer}-{number}")) is None:
+        raise SystemExit(f"record {number} was not written")
+"""
+
+
+def test_index_lines_from_concurrent_processes_stay_whole(tmp_path: Path) -> None:
+    """Several processes appending to one ``index.jsonl`` at once lose no line
+    and tear none: every line parses and every record has exactly one."""
+    log_dir = tmp_path / "logs"
+    gate_dir = tmp_path / "gate"
+    gate_dir.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("LLMKIT_LOG")}
+    writers = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _WRITER,
+                str(log_dir),
+                str(gate_dir),
+                str(writer),
+                str(_RECORDS_PER_WRITER),
+            ],
+            cwd=_ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for writer in range(_WRITERS)
+    ]
+    try:
+        deadline = time.monotonic() + 120
+        while len(list(gate_dir.glob("ready-*"))) < _WRITERS:
+            exited = [writer for writer in writers if writer.poll() is not None]
+            if exited or time.monotonic() > deadline:
+                break
+            time.sleep(0.01)
+        (gate_dir / "go").touch()
+        outputs = [writer.communicate(timeout=120)[0] for writer in writers]
+    finally:
+        for writer in writers:
+            if writer.poll() is None:
+                writer.kill()
+                _ = writer.wait()
+    assert [
+        (writer.returncode, output) for writer, output in zip(writers, outputs, strict=True)
+    ] == [(0, "")] * _WRITERS
+
+    lines = (log_dir / INDEX_FILENAME).read_text(encoding="utf-8").splitlines()
+    labels: list[str] = []
+    torn: list[str] = []
+    for line in lines:
+        try:
+            labels.append(cast("dict[str, str]", json.loads(line))["label"])
+        except (ValueError, KeyError, TypeError):
+            torn.append(line)
+    assert torn == []
+    expected = sorted(
+        f"w{writer}-{number}" for writer in range(_WRITERS) for number in range(_RECORDS_PER_WRITER)
+    )
+    assert sorted(labels) == expected
+    assert len(list(log_dir.glob("*.yaml"))) == len(expected)
+
+
+def test_index_rotates_while_another_writer_holds_it_open(tmp_path: Path) -> None:
+    """Rotation renames the index even while another writer has it open for
+    append, and that writer's line lands in the rotated generation."""
+    index = tmp_path / INDEX_FILENAME
+    _ = index.write_text('{"file": "a.yaml"}\n' * 4, encoding="utf-8")
+    sink = LocalYamlLogSink(tmp_path, retention_days=None, max_index_bytes=10)
+    # Opened exactly as ``_append_index`` opens it.
+    with open(index, "a", encoding="utf-8", opener=open_private) as held:
+        outcome = sink._maybe_prune()  # private: the housekeeping verdict under test
+        assert outcome is None
+        assert not index.exists()
+        _ = held.write('{"file": "late.yaml"}\n')
+    [rotated] = list(tmp_path.glob("index-*.jsonl"))
+    assert rotated.read_text(encoding="utf-8").splitlines() == ['{"file": "a.yaml"}'] * 4 + [
+        '{"file": "late.yaml"}'
+    ]
+
+
+def test_sink_created_dir_and_files_are_usable_by_their_owner(tmp_path: Path) -> None:
+    """Whatever the platform makes of the creation modes, the writing user can
+    read back and extend what the sink created."""
+    log_dir = tmp_path / "logs"
+    sink = LocalYamlLogSink(log_dir)
+    first = sink.write_returning_path(_record(label="one"))
+    second = sink.write_returning_path(_record(label="two"))
+    assert first is not None
+    assert second is not None
+    assert (
+        cast("dict[str, object]", yaml.safe_load(first.read_text(encoding="utf-8")))["label"]
+        == "one"
+    )
+    assert len((log_dir / INDEX_FILENAME).read_text(encoding="utf-8").splitlines()) == 2
+    for created in (log_dir, first, log_dir / INDEX_FILENAME):
+        assert os.access(created, os.R_OK | os.W_OK), created.name
+
+
+@pytest.mark.skipif(os.name != "nt", reason="measures what Windows reports for the creation modes")
+def test_creation_modes_say_nothing_about_privacy_on_windows(tmp_path: Path) -> None:
+    """On Windows the ``0o700``/``0o600`` creation modes are inert: the
+    reported permission bits include group and other access, so privacy there
+    rests on the directory's access-control list, not on these modes."""
+    log_dir = tmp_path / "logs"
+    path = LocalYamlLogSink(log_dir).write_returning_path(_record())
+    assert path is not None
+    modes = {
+        "dir": oct(log_dir.stat().st_mode & 0o777),
+        "record": oct(path.stat().st_mode & 0o777),
+        "index": oct((log_dir / INDEX_FILENAME).stat().st_mode & 0o777),
+    }
+    assert modes == {"dir": "0o777", "record": "0o666", "index": "0o666"}
