@@ -12,7 +12,6 @@ finish, so a hang fails its case instead of the suite. A child ends with
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import subprocess
 import sys
@@ -20,6 +19,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from litellm.litellm_core_utils import get_model_cost_map
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
 from llmkit import sync
@@ -476,11 +476,8 @@ print("done")
     )
 
 
-_COST_MAP_REFRESH = importlib.util.find_spec("litellm.litellm_core_utils.get_model_cost_map")
-
-
 @pytest.mark.skipif(
-    _COST_MAP_REFRESH is None,
+    not hasattr(get_model_cost_map, "_refresh_again_in_forked_child"),
     reason="this LiteLLM fetches its cost map during import, with no background refresh to restart",
 )
 def test_child_does_not_restart_litellms_cost_map_refresh(tmp_path: Path) -> None:
