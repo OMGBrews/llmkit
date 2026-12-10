@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from litellm.litellm_core_utils import get_model_cost_map
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
 from llmkit import sync
@@ -472,6 +473,59 @@ assert first is not None and rest, (first, rest)
 print("done")
 """,
         tmp_path,
+    )
+
+
+@pytest.mark.skipif(
+    not hasattr(get_model_cost_map, "_refresh_again_in_forked_child"),
+    reason="this LiteLLM fetches its cost map during import, with no background refresh to restart",
+)
+def test_child_does_not_restart_litellms_cost_map_refresh(tmp_path: Path) -> None:
+    """A child forked while LiteLLM is still fetching its cost map starts no
+    fetch of its own, and the parent keeps the one it had in flight.
+
+    LiteLLM's fork hook restarts every unfinished refresh in the child, on a
+    new thread in native code. The scenario plants an unfinished refresh and
+    replaces the restart with a recorder, so it needs no network; it also
+    fails if LiteLLM renames what the fork hooks reach for.
+    """
+    _run(
+        r"""
+import litellm
+from litellm.litellm_core_utils import get_model_cost_map as cost_map
+
+from llmkit import sync
+
+assert isinstance(cost_map._RunningRefreshes.current, tuple)
+assert callable(cost_map._start_refresh)
+assert callable(cost_map._refresh_again_in_forked_child)
+
+
+class Unfinished:
+    source = timeout = max_attempts = started = None
+    ended = threading.Event()
+
+
+restarted = []
+cost_map._start_refresh = lambda *args: restarted.append(args)
+planted = Unfinished()
+cost_map._RunningRefreshes.current = (planted,)
+
+
+def child():
+    assert restarted == [], restarted
+    assert cost_map._RunningRefreshes.current == ()
+
+
+assert reap(fork_child(child)) == 0
+assert cost_map._RunningRefreshes.current == (planted,)
+assert restarted == []
+# LiteLLM's exit hook would wait on the planted refresh.
+cost_map._RunningRefreshes.current = ()
+print("done")
+""",
+        tmp_path,
+        fake=False,
     )
 
 

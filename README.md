@@ -1460,7 +1460,11 @@ state stay with the parent. llmkit's shared locks (sync loop, rate limiter,
 cache, transport and logging) are unheld in the child, including the lock of an
 `InMemoryLLMCache` installed with `configure_llm_cache`, whose entries stay.
 LiteLLM's logging worker starts clean on the child's first call, and the
-callbacks the parent had queued run only in the parent.
+callbacks the parent had queued run only in the parent. LiteLLM 1.113 and later
+fetch the model cost map on a background thread during import; a child forked
+before that fetch finishes does not start one of its own and keeps the cost map
+the parent had at the fork, which is the one bundled with LiteLLM, so its
+`approximate_cost` is priced from that.
 
 The rest is the host's or unsupported. A sync stream opened before the fork
 belongs to the parent: its next `next()` in the child raises `RuntimeError`, or

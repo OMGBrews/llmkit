@@ -8,6 +8,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A child forked right after import no longer crashes or hangs with LiteLLM
+  1.113.** LiteLLM 1.113 fetches its model cost map on a background thread
+  during import, and starts that fetch again in any child forked before it
+  finished. On macOS such a child was killed by a signal or hung, and on Linux
+  its exit could stall. llmkit now hides the unfinished fetch from the child:
+  the child starts none, keeps the cost map the parent had at the fork (the one
+  bundled with LiteLLM) and prices `approximate_cost` from it. The parent's
+  fetch is unaffected.
+
 - **Structured calls retain their validation contract with Instructor 1.18.**
   Request schema preparation remains independent of strict local JSON parsing,
   so open objects and mapping schemas are preserved without allowing type

@@ -152,9 +152,8 @@ def test_disable_reaches_litellm_as_thinking_disabled() -> None:
     from litellm.llms.deepseek.chat.transformation import DeepSeekChatConfig
 
     provider = DeepSeekProvider(api_key="sk-test")
-    # Compare the actual mapped payload directly: upstream's unparameterized
-    # dict return otherwise narrows an annotated local back to dict[Unknown, Unknown].
-    assert DeepSeekChatConfig().map_openai_params(  # pyright: ignore[reportUnknownMemberType]  # raw-litellm: unparameterized upstream dict
+    # raw-litellm: compare the actual mapped payload directly.
+    assert DeepSeekChatConfig().map_openai_params(
         non_default_params=provider.reasoning_kwargs("disable", "deepseek-chat"),
         optional_params={},
         model="deepseek-chat",
