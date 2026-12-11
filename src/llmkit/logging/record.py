@@ -157,7 +157,9 @@ class LLMCallRecord:
     surface: ``tools`` is the tool list as offered to the provider (each entry
     the ``{"type": "function", "function": {...}}`` wire shape
     :meth:`~llmkit.ToolDefinition.to_litellm` produces) and ``tool_calls`` is
-    the calls the model requested (:meth:`~llmkit.ToolCall.to_wire` shape).
+    the calls the model requested whose arguments parsed
+    (:meth:`~llmkit.ToolCall.to_wire` shape); malformed ones are listed in
+    ``response`` under ``invalid_calls``.
 
     ``usage`` carries token counts as delivered by LiteLLM on successful,
     truncated, filtered and native-failed completions, and on answers that

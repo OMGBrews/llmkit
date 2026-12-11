@@ -99,7 +99,7 @@ own `format_version` key.
   `# ok|ERROR | feature/label | model | schema | <ms>ms | $<cost>`. `$?` means no cost
   estimate (a failed attempt, an unpriced model, or a stream without usage).
 - **Header line 2** is the start time, then `call=<first 8 of call_id> attempt=<n>`,
-  `repairs=<n>` when the model's answer was rejected and the model was asked again, and
+  `repairs=<n>` when an answer was rejected and re-asked inside this same attempt, and
   `cache=hit` when the response cache answered (`source_call_id` names the call whose
   answer it reused).
 - **The body** lists metadata first and the large values last: `error`,
