@@ -325,6 +325,11 @@ def test_unscoped_record_keeps_the_pre_run_id_shape(tmp_path: Path) -> None:
         "requested_service_tier",
         "served_service_tier",
         "repairs",
+        "error_type",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "process_id",
         "format_version",
         "llmkit_version",
     }

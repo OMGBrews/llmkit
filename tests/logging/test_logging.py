@@ -111,6 +111,11 @@ def test_index_jsonl_appends_one_documented_line_per_write(tmp_path: Path) -> No
         "requested_service_tier",
         "served_service_tier",
         "repairs",
+        "error_type",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "process_id",
         "format_version",
         "llmkit_version",
     }

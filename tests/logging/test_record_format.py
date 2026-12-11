@@ -10,6 +10,9 @@ YAML body, in the index line, and as a ``repairs=<n>`` suffix on header line 2.
 
 from __future__ import annotations
 
+import os
+import re
+import sys
 from collections.abc import Iterator
 from importlib.metadata import version
 from pathlib import Path
@@ -19,8 +22,8 @@ import pytest
 
 from llmkit import LocalYamlLogSink, RetryPolicy
 from llmkit import calls as llm_calls
-from llmkit.logging import RECORD_FORMAT_VERSION
-from llmkit.logging.local_yaml import _repair_count
+from llmkit.logging import INDEX_FILENAME, RECORD_FORMAT_VERSION
+from llmkit.logging.local_yaml import INDEX_ERROR_MAX_CHARS, INDEX_ERROR_TRUNCATED, _repair_count
 from llmkit.logging.record import RequestSnapshot
 from llmkit.testing import FakeToolCall, Reply, TransportRequest, install
 from tests._support import OkSchema, make_record
@@ -195,3 +198,136 @@ def test_a_record_without_a_call_id_still_separates_the_repair_suffix(tmp_path: 
     assert path is not None
     line_2 = path.read_text(encoding="utf-8").splitlines()[1]
     assert line_2 == f"# {record.started_at.isoformat()} | repairs=1"
+
+
+# The error type, the bounded index error, index token counts, process id.
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("ValueError: bad value", "ValueError"),
+        ("CancelledError", "CancelledError"),
+        ("openai.RateLimitError: slow down", "openai.RateLimitError"),
+        ("not a type name: something", None),
+    ],
+)
+def test_error_type_is_the_class_an_error_starts_with(
+    tmp_path: Path, error: str | None, expected: str | None
+) -> None:
+    path = LocalYamlLogSink(tmp_path).write_returning_path(make_record(error=error))
+    assert path is not None
+    (record,) = read_disk(tmp_path)
+    assert record.body["error_type"] == expected
+    assert record.index["error_type"] == expected
+
+
+def test_a_long_error_is_cut_on_the_index_line_and_whole_in_the_yaml(tmp_path: Path) -> None:
+    error = "APIError: " + "traceback line\n" * 100
+    assert len(error) > INDEX_ERROR_MAX_CHARS
+    assert LocalYamlLogSink(tmp_path).write_returning_path(make_record(error=error)) is not None
+    (record,) = read_disk(tmp_path)
+    assert record.body["error"] == error
+    assert record.index["error"] == error[:INDEX_ERROR_MAX_CHARS] + INDEX_ERROR_TRUNCATED
+    line = (tmp_path / INDEX_FILENAME).read_text(encoding="utf-8")
+    assert len(line.encode("utf-8")) < 4096
+
+
+def test_a_short_error_is_whole_on_the_index_line(tmp_path: Path) -> None:
+    assert LocalYamlLogSink(tmp_path).write_returning_path(make_record(error="E: x")) is not None
+    (record,) = read_disk(tmp_path)
+    assert record.index["error"] == "E: x"
+
+
+def test_the_index_line_carries_the_usage_token_counts(tmp_path: Path) -> None:
+    usage = {
+        "prompt_tokens": 12,
+        "completion_tokens": 5,
+        "total_tokens": 17,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
+    sink = LocalYamlLogSink(tmp_path)
+    assert sink.write_returning_path(make_record(label="counted", usage=usage)) is not None
+    assert sink.write_returning_path(make_record(label="uncounted", usage=None)) is not None
+    by_label = {r.body["label"]: r for r in read_disk(tmp_path)}
+    counted = by_label["counted"].index
+    assert (counted["prompt_tokens"], counted["completion_tokens"], counted["total_tokens"]) == (
+        12,
+        5,
+        17,
+    )
+    uncounted = by_label["uncounted"].index
+    assert uncounted["prompt_tokens"] is None and uncounted["total_tokens"] is None
+
+
+def test_the_process_id_names_this_process_in_the_yaml_and_the_index(tmp_path: Path) -> None:
+    sink = LocalYamlLogSink(tmp_path)
+    assert sink.write_returning_path(make_record(label="one")) is not None
+    assert sink.write_returning_path(make_record(label="two")) is not None
+    records = read_disk(tmp_path)
+    ids = {r.body["process_id"] for r in records} | {r.index["process_id"] for r in records}
+    assert len(ids) == 1
+    (only,) = ids
+    assert re.fullmatch(rf"{os.getpid()}-[0-9a-f]{{8}}", cast("str", only))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fork is POSIX-only")
+def test_a_forked_child_gets_its_own_process_id() -> None:
+    from llmkit.logging import local_yaml
+
+    parent = local_yaml._process_id.get()
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - runs in the child
+        os.close(read_fd)
+        _ = os.write(write_fd, local_yaml._process_id.get().encode())
+        os._exit(0)
+    os.close(write_fd)
+    child = os.read(read_fd, 100).decode()
+    os.close(read_fd)
+    _ = os.waitpid(pid, 0)
+    assert child.startswith(f"{pid}-")
+    assert child != parent
+
+
+# Literal blocks and no folding.
+
+
+def test_multi_line_and_long_text_is_written_as_sent(tmp_path: Path) -> None:
+    long_line = ("Answer verbatim and never invent a figure. " * 8).strip()
+    prompt = f"You are a careful assistant.\n{long_line}\nThe ticket follows.\n"
+    response = "line one\n  indented line\nline three"
+    path = LocalYamlLogSink(tmp_path).write_returning_path(
+        make_record(prompt=prompt, response=response)
+    )
+    assert path is not None
+    raw = path.read_text(encoding="utf-8")
+    # The long line survives unfolded, so grep finds a phrase from it.
+    assert long_line in raw
+    assert "  indented line" in raw
+    assert "prompt: |" in raw
+    (record,) = read_disk(tmp_path)
+    assert record.body["prompt"] == prompt
+    assert record.body["response"] == response
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "trailing space \nx",
+        "tab\tthere\nx",
+        "bell\x07\nx",
+        "\n",
+        "a\n\n\nb\n\n",
+        "...\n---",
+        "a\r\nb",
+    ],
+)
+def test_text_a_literal_block_cannot_hold_still_round_trips(tmp_path: Path, text: str) -> None:
+    path = LocalYamlLogSink(tmp_path).write_returning_path(make_record(response=text))
+    assert path is not None
+    (record,) = read_disk(tmp_path)
+    assert record.body["response"] == text

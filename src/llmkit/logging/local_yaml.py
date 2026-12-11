@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import traceback
@@ -116,6 +117,21 @@ Recipes: `head -qn1 *.yaml` (verdicts), `grep -l '^# ERROR' *.yaml` (failed atte
 `jq -s 'group_by(.call_id)[] | max_by(.attempt) | select(.error) | .file' index.jsonl`
 """
 
+#: The longest ``error`` the index line carries, in characters. A longer one
+#: is cut and ends with :data:`INDEX_ERROR_TRUNCATED`; the YAML body keeps the
+#: whole text. Bounded so an index line stays short enough to append whole.
+INDEX_ERROR_MAX_CHARS = 500
+
+#: What ends an ``error`` the index line cut short.
+INDEX_ERROR_TRUNCATED = " [truncated; the full error is in the YAML file]"
+
+# The exception class an ``error`` string names: the text before its first
+# colon, as ``error_text`` builds it, when that text is a (dotted) identifier.
+_ERROR_TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+
+# A line width PyYAML never reaches, so it folds no scalar across lines.
+_NO_FOLDING = 2**31 - 1
+
 # Retention housekeeping runs at most this often per sink instance, so the
 # per-write cost of a bounded log dir stays one monotonic-clock read.
 _PRUNE_INTERVAL_SECONDS = 3600.0
@@ -186,6 +202,68 @@ def _repair_count(requests: object) -> int:
             count += 1
         previous = messages
     return count
+
+
+def _error_type(error: str | None) -> str | None:
+    """The exception class name an ``error`` string starts with, or ``None``.
+
+    llmkit writes ``error`` as ``"<ExceptionType>: <message>"``, or the bare
+    type name when the exception has no message. A string of another shape (a
+    record built by hand, a ``transform`` that rewrote it) yields ``None``
+    rather than a guess.
+    """
+    if not error:
+        return None
+    head = error.split(":", 1)[0]
+    return head if _ERROR_TYPE.fullmatch(head) else None
+
+
+def _index_error(error: str | None) -> str | None:
+    """``error`` as the index line carries it: whole, or cut and marked."""
+    if error is None or len(error) <= INDEX_ERROR_MAX_CHARS:
+        return error
+    return error[:INDEX_ERROR_MAX_CHARS] + INDEX_ERROR_TRUNCATED
+
+
+def _usage_count(usage: object, key: str) -> int | None:
+    """One token count from a record's ``usage`` mapping, or ``None``."""
+    if not isinstance(usage, dict):
+        return None
+    value = cast("dict[str, object]", usage).get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+class _ProcessId:
+    """``<pid>-<random>``: which process wrote a record, unique across pid reuse.
+
+    The random part is drawn again after ``fork``, so a child never shares
+    its parent's id.
+    """
+
+    def __init__(self) -> None:
+        self._lock: threading.Lock = threading.Lock()
+        self._pid: int = -1
+        self._value: str = ""
+
+    def get(self) -> str:
+        pid = os.getpid()
+        with self._lock:
+            if pid != self._pid:
+                self._pid, self._value = pid, f"{pid}-{uuid.uuid4().hex[:8]}"
+            return self._value
+
+
+_process_id = _ProcessId()
+
+
+def _reset_process_id_after_fork() -> None:
+    """A fresh id and an unheld lock in a forked child."""
+    global _process_id
+    _process_id = _ProcessId()
+
+
+if sys.platform != "win32":
+    os.register_at_fork(after_in_child=_reset_process_id_after_fork)
 
 
 # One process-wide latch for an invalid LLMKIT_LOG_RETENTION_DAYS, so every
@@ -989,6 +1067,7 @@ class LocalYamlLogSink:
             "provider": record.provider,
             "schema": record.schema,
             "run_id": record.run_id,
+            "process_id": _process_id.get(),
             "call_id": record.call_id,
             "attempt": record.attempt,
             "repairs": _repair_count(record.requests),
@@ -1012,6 +1091,7 @@ class LocalYamlLogSink:
                 round(record.first_chunk_ms, 1) if record.first_chunk_ms is not None else None
             ),
             "approximate_cost": record.approximate_cost,
+            "error_type": _error_type(record.error),
             "error": record.error,
             "partial_text": record.partial_text,
             "response": cast("object", record.response),
@@ -1045,7 +1125,9 @@ class LocalYamlLogSink:
                         default_flow_style=False,
                         sort_keys=False,
                         allow_unicode=True,
-                        width=120,
+                        # Never fold a long line: a phrase from a prompt must be
+                        # findable with grep in the file as written.
+                        width=_NO_FOLDING,
                     )
                 published = self._publish_closing_fallback(part, candidate, log_dir)
             except FileExistsError:
@@ -1237,10 +1319,18 @@ class LocalYamlLogSink:
                     round(record.first_chunk_ms, 1) if record.first_chunk_ms is not None else None
                 ),
                 "approximate_cost": record.approximate_cost,
-                "error": record.error,
+                # Bounded: the YAML body keeps the whole text.
+                "error": _index_error(record.error),
                 "requested_service_tier": record.requested_service_tier,
                 "served_service_tier": record.served_service_tier,
                 "repairs": _repair_count(record.requests),
+                "error_type": _error_type(record.error),
+                # Flat copies of the YAML's usage counts, so a token sum is one
+                # scan of the index.
+                "prompt_tokens": _usage_count(record.usage, "prompt_tokens"),
+                "completion_tokens": _usage_count(record.usage, "completion_tokens"),
+                "total_tokens": _usage_count(record.usage, "total_tokens"),
+                "process_id": _process_id.get(),
                 # Last, after every key older readers know: the format stamps
                 # the YAML body also carries, identical values.
                 "format_version": RECORD_FORMAT_VERSION,

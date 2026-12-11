@@ -11,12 +11,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The log record format is versioned, and every record says so.** The
   default sink's YAML body and `index.jsonl` keys are now a documented
   contract that only grows (see the README's "The record format is a versioned
-  contract"). Every YAML body opens with, and every index line ends with,
+  contract"). Every YAML body opens with, and every index line carries,
   `format_version` (an integer, `1`, exported as
   `llmkit.logging.RECORD_FORMAT_VERSION`; it changes only when a key is
-  removed, renamed, retyped or moved within the index line, or header line 1
+  removed, renamed or retyped, the index keys are reordered, or header line 1
   changes shape) and `llmkit_version` (the installed `omg-llmkit` version).
-  A parser that pins the index line's key set sees new keys at its end.
+  New index keys are appended at the end of the line; a parser that pins the
+  index line's key set sees the new keys there.
+- **More of the record is searchable without opening it.** `error_type` (the
+  exception class at the start of `error`) is in the YAML body and on the index
+  line; `prompt_tokens`, `completion_tokens` and `total_tokens` are copied flat
+  onto the index line; and `process_id` (`<pid>-<random>`) names the writing
+  process in both. Multi-line text is written as YAML literal blocks and long
+  lines are no longer folded, so a phrase from a prompt is findable with
+  `grep`; the values `yaml.safe_load` returns are unchanged.
+
 - **A repaired answer is visible without opening the record.** `repairs`, in
   the YAML body after `attempt`, on the index line and, when not zero, as a
   `repairs=<n>` suffix on header line 2, counts the requests in an attempt
@@ -32,7 +41,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the sink replaces the file only when that marker names an older format, and
   never touches a `README.md` without it. It is created `0o600` on POSIX and
   is never pruned.
-
 - **Provider cache token counts in usage.** `TokenUsage` and
   `LLMCallRecord.usage` now carry `cache_write_tokens` and `cached_read_tokens`
   through structured, buffered text/tool and streamed text/tool calls and their
@@ -42,6 +50,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   token totals and rate-limit accounting are unchanged. The counts are
   aggregates, without retention-duration splits, and do not promise enough
   information for exact billing.
+
+### Changed
+
+- **The index line's `error` is bounded.** An `error` longer than 500
+  characters (`INDEX_ERROR_MAX_CHARS`) is cut on the `index.jsonl` line and
+  ends with `[truncated; the full error is in the YAML file]`. The YAML body
+  keeps the whole text. A provider message can embed a traceback; an unbounded
+  line could exceed the size POSIX appends write whole.
 
 ### Fixed
 

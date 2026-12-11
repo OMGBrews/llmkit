@@ -33,6 +33,13 @@ class LogSafeDumper(yaml.SafeDumper):
     unrepresentable object is rendered as ``str(obj)``. The log therefore
     always contains plain, safe-load-able YAML regardless of what the sink is
     fed.
+
+    A multi-line string is written as a literal block (``|``), so a prompt,
+    an answer or a traceback reads in the file as it was sent, line for line,
+    instead of as one escaped double-quoted line. PyYAML's emitter still falls
+    back to a quoted scalar when a literal block cannot represent the string
+    exactly (trailing spaces on a line, control characters), so the value
+    ``safe_load`` returns is always the original string.
     """
 
 
@@ -52,6 +59,14 @@ def _represent_fallback(dumper: yaml.SafeDumper, data: object) -> yaml.Node:
     return dumper.represent_str(text)
 
 
+def _represent_str(dumper: yaml.SafeDumper, data: str) -> yaml.Node:
+    """A multi-line string as a literal block; anything else as SafeDumper does."""
+    if "\n" in data:
+        return dumper.represent_scalar("tag:yaml.org,2002:str", data, style="|")  # pyright: ignore[reportUnknownMemberType]  # yaml stubs leave represent_scalar's value untyped
+    return dumper.represent_str(data)
+
+
+LogSafeDumper.add_representer(str, _represent_str)
 # Enum first: multi-representers match in registration order, and an Enum
 # member is also an ``object``, so the generic fallback would shadow it.
 LogSafeDumper.add_multi_representer(enum.Enum, _represent_enum)

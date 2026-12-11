@@ -2,9 +2,10 @@
 
 The thinnest of the four: option merge, one transport call, one record built by
 :func:`~llmkit.calls._shared.build_text_record`, wrapped in the shared retry
-pass. A failed attempt logs ``response: None``, distinct from a successful
-empty completion's ``""`` — the streaming surface differs on purpose and logs
-its partial transcript instead.
+pass. An attempt that failed before an answer arrived logs ``response: None``,
+distinct from a successful empty completion's ``""``; an answer the caller's
+``on_result`` hook rejected is kept in ``response`` beside its ``error``. The
+streaming surface differs on purpose and logs its partial transcript instead.
 """
 
 from __future__ import annotations
@@ -172,10 +173,11 @@ async def text_llm_call(
         begin_queue_wait()
         started_at = datetime.now(UTC)
         start_t = time.monotonic()
-        # None until the transport returns: a failed attempt logs
-        # ``response: None`` (per the LLMCallRecord contract), distinct from
-        # a successful empty completion's ``response: ""``. The streaming
-        # path differs on purpose — it logs the partial transcript.
+        # None until the transport returns: an attempt that failed before an
+        # answer arrived logs ``response: None`` (per the LLMCallRecord
+        # contract), distinct from a successful empty completion's
+        # ``response: ""``; an answer ``on_result`` rejected keeps its text.
+        # The streaming path differs on purpose — it logs the partial transcript.
         text: str | None = None
         cost: float | None = None
         usage: TokenUsage | None = None

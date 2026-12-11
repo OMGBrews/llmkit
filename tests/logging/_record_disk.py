@@ -31,6 +31,7 @@ from llmkit import (
 from llmkit import calls as llm_calls
 from llmkit.logging import INDEX_FILENAME, LoggingHealth, LogSink, get_log_sink
 from llmkit.logging import _delivery as delivery
+from llmkit.logging.local_yaml import INDEX_ERROR_MAX_CHARS, INDEX_ERROR_TRUNCATED
 from llmkit.testing import Reply, TransportRequest
 from tests._support import OkSchema
 
@@ -61,6 +62,7 @@ YAML_KEYS: tuple[str, ...] = (
     "provider",
     "schema",
     "run_id",
+    "process_id",
     "call_id",
     "attempt",
     "repairs",
@@ -80,6 +82,7 @@ YAML_KEYS: tuple[str, ...] = (
     "queue_wait_ms",
     "first_chunk_ms",
     "approximate_cost",
+    "error_type",
     "error",
     "partial_text",
     "response",
@@ -108,9 +111,17 @@ INDEX_KEYS: tuple[str, ...] = (
     "requested_service_tier",
     "served_service_tier",
     "repairs",
+    "error_type",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "process_id",
     "format_version",
     "llmkit_version",
 )
+
+#: Index keys that are flat copies of a count in the YAML body's ``usage``.
+USAGE_INDEX_KEYS: tuple[str, ...] = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 #: Header line 1, as ``LocalYamlLogSink._summary_header`` builds it.
 HEADER_LINE_1 = re.compile(
@@ -247,8 +258,21 @@ def check_contract(record: DiskRecord) -> None:
 
     assert tuple(record.index) == INDEX_KEYS, set(record.index) ^ set(INDEX_KEYS)
     assert record.index["file"] == record.path.name
+    usage = cast("dict[str, object] | None", body["usage"])
     for key in INDEX_KEYS[1:]:
-        assert record.index[key] == body[key], (key, record.index[key], body[key])
+        if key in USAGE_INDEX_KEYS:
+            expected = usage.get(key) if usage is not None else None
+        elif key == "error" and isinstance(body["error"], str):
+            # The index bounds ``error``; the YAML keeps the whole text.
+            full = body["error"]
+            expected = (
+                full
+                if len(full) <= INDEX_ERROR_MAX_CHARS
+                else full[:INDEX_ERROR_MAX_CHARS] + INDEX_ERROR_TRUNCATED
+            )
+        else:
+            expected = body[key]
+        assert record.index[key] == expected, (key, record.index[key], expected)
 
 
 def fake_answer(request: TransportRequest) -> Reply:
