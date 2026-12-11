@@ -8,6 +8,56 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Records say whether a fake answered.** `LLMCallRecord.transport` is
+  `"fake"` when an `llmkit.testing` fake was installed when the record was
+  built and `"provider"` otherwise, on every lane, cache hits included
+  (`None` only on a directly constructed record). Records a test run writes
+  no longer read as real provider calls. The default sink writes it in the
+  YAML body after `provider` and on the `index.jsonl` line just before
+  `format_version`.
+- **The mapped finish reason is recorded.** `LLMCallRecord.finish_reason`
+  carries LiteLLM's normalized reason (`stop`, `length`, `tool_calls`,
+  `content_filter`, ...) on every lane wherever the transport delivered one:
+  clean, truncated, filtered, provider-failed and validation-failed attempts.
+  It is `None` for a response with no choices, an attempt that failed before a
+  response, an abandoned stream and a cache hit, so a degenerate no-choice
+  answer or an unexpected reason no longer reads as a plain clean `ok`. The
+  YAML body carries it just before `native_finish_reason`; `index.jsonl` does
+  not. `StructuredOutputError.finish_reason` carries the rejected
+  completion's mapped reason on the structured lane.
+- **The log record format is versioned, and every record says so.** The
+  default sink's YAML body and `index.jsonl` keys are now a documented
+  contract that only grows (see the README's "The record format is a versioned
+  contract"). Every YAML body opens with, and every index line carries,
+  `format_version` (an integer, `1`, exported as
+  `llmkit.logging.RECORD_FORMAT_VERSION`; it changes only when a key is
+  removed, renamed or retyped, the index keys are reordered, or header line 1
+  changes shape) and `llmkit_version` (the installed `omg-llmkit` version).
+  New index keys are appended at the end of the line; a parser that pins the
+  index line's key set sees the new keys there.
+- **More of the record is searchable without opening it.** `error_type` (the
+  exception class at the start of `error`) is in the YAML body and on the index
+  line; `prompt_tokens`, `completion_tokens` and `total_tokens` are copied flat
+  onto the index line; and `process_id` (`<pid>-<random>`) names the writing
+  process in both. Multi-line text is written as YAML literal blocks and long
+  lines are no longer folded, so a phrase from a prompt is findable with
+  `grep`; the values `yaml.safe_load` returns are unchanged.
+
+- **A repaired answer is visible without opening the record.** `repairs`, in
+  the YAML body after `attempt`, on the index line and, when not zero, as a
+  `repairs=<n>` suffix on header line 2, counts the requests in an attempt
+  that re-asked the model about an answer it rejected. A structured call whose
+  first answer failed validation and whose repair succeeded used to read
+  `# ok` with nothing near the top to say so; `grep -l 'repairs=' *.yaml` now
+  lists every such attempt. A refused-temperature reissue is not counted.
+- **A reader's guide in every log folder.** The default sink writes a short
+  `README.md` into each folder it writes records to, after the first
+  successful write there, so an agent opening the folder cold learns that a
+  file is one attempt, the header's shape, where rejected answers are, and a
+  few `grep`/`jq` recipes. Its first line is a marker naming the record format;
+  the sink replaces the file only when that marker names an older format, and
+  never touches a `README.md` without it. It is created `0o600` on POSIX and
+  is never pruned.
 - **Provider cache token counts in usage.** `TokenUsage` and
   `LLMCallRecord.usage` now carry `cache_write_tokens` and `cached_read_tokens`
   through structured, buffered text/tool and streamed text/tool calls and their
@@ -17,6 +67,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   token totals and rate-limit accounting are unchanged. The counts are
   aggregates, without retention-duration splits, and do not promise enough
   information for exact billing.
+
+### Changed
+
+- **The index line's `error` is bounded.** An `error` longer than 500
+  characters (`INDEX_ERROR_MAX_CHARS`) is cut on the `index.jsonl` line and
+  ends with `[truncated; the full error is in the YAML file]`. The YAML body
+  keeps the whole text. A provider message can embed a traceback; an unbounded
+  line could exceed the size POSIX appends write whole.
 
 ### Fixed
 

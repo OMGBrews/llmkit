@@ -38,7 +38,9 @@ from llmkit._snapshot import snapshot_data, snapshot_prompt, snapshot_tools
 from llmkit._types import ChatMessage, ReasoningEffort, ServiceTier, ServiceTierRequest
 from llmkit.calls._shared import (
     error_text,
+    failed_finish_reason,
     parse_tool_calls,
+    record_transport,
     rejected_arguments_text,
     resolve_call,
     resolve_model_and_provider,
@@ -357,6 +359,7 @@ async def _stream_tools_once(
     diagnostics: OutputLimitDiagnostics | None = None
     partial_text: str | None = None
     native_finish_reason: str | None = None
+    finish_reason: str | None = None
     usage: TokenUsage | None = None
     # The latch that separates "abandoned mid-flight" from "took the result and
     # stopped". Set *before* the terminal yield, because that is where an
@@ -419,6 +422,7 @@ async def _stream_tools_once(
                 on_repair([])
                 cost = item.approximate_cost
                 native_finish_reason = item.native_stop_reason
+                finish_reason = item.stop_reason
                 usage = token_usage_from_wire(item.usage)
                 _litellm.raise_for_finish(
                     item.stop_reason,
@@ -461,6 +465,7 @@ async def _stream_tools_once(
         raise
     except Exception as exc:
         error = error_text(exc)
+        finish_reason = failed_finish_reason(exc, finish_reason)
         if isinstance(exc, OutputLimitError):
             diagnostics = exc.diagnostics
             usage = token_usage_from_output_limit(exc)
@@ -520,6 +525,8 @@ async def _stream_tools_once(
             native_finish_reason=native_finish_reason,
             requested_service_tier=tiers.requested,
             served_service_tier=tiers.served,
+            transport=record_transport(),
+            finish_reason=finish_reason,
             first_chunk_ms=(
                 (first_chunk_at - start_t) * 1000 if first_chunk_at is not None else None
             ),

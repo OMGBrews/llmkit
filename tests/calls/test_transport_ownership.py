@@ -17,7 +17,7 @@ async def test_transport_entry_cannot_change_next_attempt() -> None:
 
     async def transport(
         working: str | Sequence[ChatMessage], **_kwargs: object
-    ) -> tuple[str, float | None, WireUsage, str | None]:
+    ) -> tuple[str, float | None, WireUsage, str | None, str | None]:
         nonlocal attempts
         attempts += 1
         assert working == expected
@@ -26,7 +26,7 @@ async def test_transport_entry_cannot_change_next_attempt() -> None:
             parts = cast("list[dict[str, object]]", working[0]["content"])
             parts[0]["text"] = "transport changed its working prompt"
             raise TimeoutError("retry")
-        return "done", None, WireUsage(), None
+        return "done", None, WireUsage(), None, "stop"
 
     with (
         patch("llmkit._litellm.acompletion_text", transport),

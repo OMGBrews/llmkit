@@ -26,10 +26,12 @@ from llmkit._types import ChatMessage, ReasoningEffort, ServiceTier
 from llmkit.calls._shared import (
     compose_validation_budget,
     error_text,
+    failed_finish_reason,
     fallback_log_dump,
     guard_output_schema,
     logger,
     parse_tool_calls,
+    record_transport,
     rejected_arguments_text,
     resolve_call,
     resolve_model_and_provider,
@@ -228,6 +230,7 @@ async def tool_llm_call[T: BaseModel](
         diagnostics: OutputLimitDiagnostics | None = None
         partial_text: str | None = None
         native_finish_reason: str | None = None
+        finish_reason: str | None = None
         usage: TokenUsage | None = None
         # What the transport actually sent, copied right after its await (see
         # :func:`llmkit._litellm.sent_temperature`); the caller's value until then.
@@ -274,6 +277,7 @@ async def tool_llm_call[T: BaseModel](
                 attempt=attempt_offset + attempt_count,
             )
             sent_temperature = _litellm.sent_temperature(args.temperature)
+            finish_reason = stop_reason
             # Only a received all-malformed round replaces repair. Transport
             # failures above retain it; all other received outcomes clear it.
             repair = []
@@ -364,6 +368,7 @@ async def tool_llm_call[T: BaseModel](
             # ``str(exc)`` is empty for a bare ``CancelledError``, so the
             # message is dropped rather than logged as ``"CancelledError: "``.
             error = error_text(exc)
+            finish_reason = failed_finish_reason(exc, finish_reason)
             if isinstance(exc, OutputLimitError):
                 diagnostics = exc.diagnostics
                 usage = token_usage_from_output_limit(exc)
@@ -414,6 +419,8 @@ async def tool_llm_call[T: BaseModel](
                     native_finish_reason=native_finish_reason,
                     requested_service_tier=tiers.requested,
                     served_service_tier=tiers.served,
+                    transport=record_transport(),
+                    finish_reason=finish_reason,
                 )
             )
 

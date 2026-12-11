@@ -45,6 +45,9 @@ call logging. Consequences worth knowing:
   as Ollama.
 - **No mid-stream failure.** A fake can fail a streaming call only before its
   first chunk.
+- **Records say a fake answered.** Every call record built while a fake is
+  installed, a cache hit's included, carries ``transport: "fake"`` rather than
+  ``"provider"``, in the YAML body and on the ``index.jsonl`` line.
 
 This module imports neither LiteLLM nor pytest.
 """

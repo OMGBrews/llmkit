@@ -10,17 +10,20 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import functools
 import inspect
 import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import traceback
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
+from importlib import metadata
 from pathlib import Path
 from typing import Any, cast, override
 
@@ -63,6 +66,72 @@ DEFAULT_RETENTION_DAYS = 30
 #: retention policy). ``None`` on the sink disables rotation.
 DEFAULT_MAX_INDEX_BYTES = 50 * 2**20
 
+#: The version of the on-disk record format this sink writes, stamped as
+#: ``format_version`` into every YAML body and ``index.jsonl`` line. The
+#: per-call YAML keys and the index line keys are a contract that only grows:
+#: adding a key (nullable, so an older file simply lacks it) never changes
+#: this number; removing, renaming or retyping a key, moving a key within the
+#: index line, or changing the shape of the header's first line does, and
+#: ships in an announced breaking release.
+RECORD_FORMAT_VERSION = 1
+
+#: The reader's guide the sink writes into every folder it writes records to.
+GUIDE_FILENAME = "README.md"
+
+# The guide's first line. A ``README.md`` whose first line is not this marker
+# is someone else's file and is never touched.
+_GUIDE_MARKER = re.compile(r"<!-- llmkit log guide; format_version: (\d+) -->")
+
+# What a reader opening this folder cold cannot learn from the records
+# themselves. Kept short: the records are meant to explain themselves.
+_GUIDE_TEXT = """\
+<!-- llmkit log guide; format_version: {format_version} -->
+# LLM call logs written by llmkit
+
+llmkit's records of LLM calls. This guide describes record format version {format_version};
+when several llmkit versions share the folder, trust each record's `format_version`.
+
+- **One `.yaml` file is one attempt, not one call.** The attempts of one call share
+  `call_id` and are numbered by `attempt`. A call failed when its highest attempt is an
+  error; an `ERROR` attempt followed by an `ok` one was retried and succeeded.
+- **Header line 1** is that attempt's verdict:
+  `# ok|ERROR | feature/label | model | schema | <ms>ms | $<cost>`. `$?` means no cost
+  estimate (a failed attempt, an unpriced model, or a stream without usage).
+- **Header line 2** is the start time, then `call=<first 8 of call_id> attempt=<n>`,
+  `repairs=<n>` when it re-asked the model about a rejected answer (a tool turn re-asks on
+  the attempt after the `ERROR` one that holds the rejected arguments), and
+  `cache=hit` when the response cache answered (`source_call_id` names the call whose
+  answer it reused).
+- **The body** lists metadata first and the large values last: `error`,
+  `partial_text` (a truncated, filtered or rejected answer), `response` (the answer as
+  data), `prompt` (the caller's prompt) and `requests` (every request sent, in order).
+  A request with `repair: true` re-asks the model: its messages quote the rejected answer
+  and the errors it was rejected for.
+- **A missing key** means the file predates that key, not that the value was null.
+- **`index.jsonl`** has one line per record with a subset of its keys; lines can outlive
+  the files retention deleted. A file name ends in 8 random hex digits, not the call id.
+  `run_id` is null unless the application set one (`run_scope`, `set_run_id`, `LLMKIT_RUN_ID`).
+
+Recipes: `head -qn1 *.yaml` (verdicts), `grep -l '^# ERROR' *.yaml` (failed attempts),
+`grep -l 'repairs=' *.yaml` (repaired answers), and the failed calls:
+`jq -s 'group_by(.call_id)[] | max_by(.attempt) | select(.error) | .file' index.jsonl`
+"""
+
+#: The longest ``error`` the index line carries, in characters. A longer one
+#: is cut and ends with :data:`INDEX_ERROR_TRUNCATED`; the YAML body keeps the
+#: whole text. Bounded so an index line stays short enough to append whole.
+INDEX_ERROR_MAX_CHARS = 500
+
+#: What ends an ``error`` the index line cut short.
+INDEX_ERROR_TRUNCATED = " [truncated; the full error is in the YAML file]"
+
+# The exception class an ``error`` string names: the text before its first
+# colon, as ``error_text`` builds it, when that text is a (dotted) identifier.
+_ERROR_TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+
+# A line width PyYAML never reaches, so it folds no scalar across lines.
+_NO_FOLDING = 2**31 - 1
+
 # Retention housekeeping runs at most this often per sink instance, so the
 # per-write cost of a bounded log dir stays one monotonic-clock read.
 _PRUNE_INTERVAL_SECONDS = 3600.0
@@ -92,6 +161,116 @@ class _TransformContractError(TypeError):
     warn-once latch's signature distinct from a hook that raises a genuine
     ``TypeError``. It carries no message: the caller words the warning.
     """
+
+
+@functools.cache
+def _installed_version() -> str:
+    """The installed ``omg-llmkit`` distribution version, read once.
+
+    Stamped as ``llmkit_version``: the version the package metadata names,
+    not the exact commit of a source checkout. The fallback matches
+    ``llmkit.__version__``'s; that attribute is not imported here because this
+    module loads while ``llmkit`` itself is still initializing.
+    """
+    try:
+        return metadata.version("omg-llmkit")
+    except metadata.PackageNotFoundError:  # pragma: no cover - source tree without an install
+        return "0.0.0+unknown"
+
+
+def _repair_count(requests: object) -> int:
+    """How many requests in one attempt re-ask the model about a rejected answer.
+
+    A structured call's in-call schema repair and a tool turn's re-ask after
+    rejected arguments are recorded with ``repair`` set. A refused-temperature
+    reissue repeats the request it replaces, with the same flag and the same
+    messages, so an entry whose messages equal the previous entry's is that
+    reissue and is not counted again. Anything that is not a list of mappings
+    (a ``transform`` hook may rewrite ``requests``) counts what it can.
+    """
+    if not isinstance(requests, list):
+        return 0
+    count = 0
+    previous: object = None
+    for entry in cast("list[object]", requests):
+        if not isinstance(entry, dict):
+            previous = None
+            continue
+        snapshot = cast("dict[str, object]", entry)
+        messages = snapshot.get("messages")
+        if snapshot.get("repair") is True and messages != previous:
+            count += 1
+        previous = messages
+    return count
+
+
+def _error_type(error: object) -> str | None:
+    """The exception class name an ``error`` string starts with, or ``None``.
+
+    llmkit writes ``error`` as ``"<ExceptionType>: <message>"``, or the bare
+    type name when the exception has no message. A string of another shape (a
+    record built by hand, a ``transform`` that rewrote it) yields ``None``
+    rather than a guess, and so does a value that is not a string at all, so a
+    malformed record is still written.
+    """
+    if not isinstance(error, str) or not error:
+        return None
+    head = error.split(":", 1)[0]
+    return head if _ERROR_TYPE.fullmatch(head) else None
+
+
+def _index_error(error: object) -> str | None:
+    """``error`` as the index line carries it: whole, or cut and marked.
+
+    A value that is not a string (a contract-breaking record) passes through
+    unchanged, as it did before the bound existed.
+    """
+    if not isinstance(error, str):
+        return cast("str | None", error)
+    if len(error) <= INDEX_ERROR_MAX_CHARS:
+        return error
+    return error[:INDEX_ERROR_MAX_CHARS] + INDEX_ERROR_TRUNCATED
+
+
+def _usage_count(usage: object, key: str) -> int | None:
+    """One token count from a record's ``usage`` mapping, or ``None``."""
+    if not isinstance(usage, dict):
+        return None
+    value = cast("dict[str, object]", usage).get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+class _ProcessId:
+    """``<pid>-<random>``: which process wrote a record, unique across pid reuse.
+
+    The random part is drawn again after ``fork``, so a child never shares
+    its parent's id.
+    """
+
+    def __init__(self) -> None:
+        self._lock: threading.Lock = threading.Lock()
+        self._pid: int = -1
+        self._value: str = ""
+
+    def get(self) -> str:
+        pid = os.getpid()
+        with self._lock:
+            if pid != self._pid:
+                self._pid, self._value = pid, f"{pid}-{uuid.uuid4().hex[:8]}"
+            return self._value
+
+
+_process_id = _ProcessId()
+
+
+def _reset_process_id_after_fork() -> None:
+    """A fresh id and an unheld lock in a forked child."""
+    global _process_id
+    _process_id = _ProcessId()
+
+
+if sys.platform != "win32":
+    os.register_at_fork(after_in_child=_reset_process_id_after_fork)
 
 
 # One process-wide latch for an invalid LLMKIT_LOG_RETENTION_DAYS, so every
@@ -201,7 +380,10 @@ class LocalYamlLogSink:
     :class:`LogSafeDumper`, so the file is always ``yaml.safe_load``-able —
     plain tags only, never ``!!python/object``. ``index.jsonl`` carries one
     short line per call (file, timestamp, feature, label, model, provider,
-    schema, duration, cost, error, whether the response cache answered it) so
+    schema, run_id, call_id, attempt, whether the response cache answered it,
+    duration, queue wait, time to first chunk, cost, error, the requested and
+    served service tier, the repair count, the error type, the token counts,
+    the process id, the transport and the two format stamps) so
     cross-call questions — "which calls errored / were slowest / most
     expensive / served from cache / the last call for feature X" —
     are a single small scan instead of globbing and parsing every YAML. The
@@ -225,7 +407,10 @@ class LocalYamlLogSink:
     new log files. At the project-root default location, a best-effort
     ``.gitignore`` seed reduces accidental commits whoever created the
     directory (an existing ``.gitignore`` is left alone); forced staging is
-    possible.
+    possible. Every folder the sink writes to also gets a short reader's
+    guide, ``README.md`` (see :meth:`_seed_guide`), and every record and index
+    line carries ``format_version`` (:data:`RECORD_FORMAT_VERSION`) and
+    ``llmkit_version``.
 
     **The default location falls back once.** When ``log_dir`` was not given,
     ``LLMKIT_LOG_DIR`` is unset, and the project-root folder cannot hold
@@ -389,6 +574,9 @@ class LocalYamlLogSink:
         # the steady-state write does not retry it; a directory the sink
         # (re)creates is always tried.
         self._seed_checked: bool = False
+        # Folders whose reader's guide this sink has already checked. A folder
+        # the sink (re)creates is dropped from it, so its guide is written again.
+        self._guided: set[Path] = set()
         # True while a failure to use the project-root default may still move
         # the sink to the per-user folder: set when default resolution picks
         # that folder, cleared by the move and by the first successful write.
@@ -598,6 +786,8 @@ class LocalYamlLogSink:
         except FileExistsError:
             if self._seed_checked:
                 return
+        else:
+            self._guided.discard(log_dir)
         if self._seed_gitignore:
             self._seed_checked = True
             try:
@@ -616,6 +806,57 @@ class LocalYamlLogSink:
                     log_dir,
                     exc_info=True,
                 )
+
+    def _seed_guide(self, log_dir: Path) -> None:
+        """Write the reader's guide into *log_dir* when it is absent or older.
+
+        Runs after a successful write, for every folder the sink writes to
+        (explicit, environment-selected, default and fallback alike), once
+        per folder per sink and again when the sink recreates the folder.
+        An existing ``README.md`` is replaced only when its first line is
+        llmkit's marker naming a lower ``format_version``, so an older llmkit
+        never overwrites a newer guide and a file without the marker is never
+        touched. A replacement is written to a private temporary file and
+        moved into place, so it is created owner-only like the records.
+        Best-effort, like the ``.gitignore`` seed: a failure is logged at
+        DEBUG and never affects the record that triggered it.
+        """
+        if log_dir in self._guided:
+            return
+        self._guided.add(log_dir)
+        guide = log_dir / GUIDE_FILENAME
+        try:
+            try:
+                # Bytes, bounded: a foreign README.md may be large or not UTF-8.
+                with guide.open("rb") as f:
+                    head = f.readline(256)
+                first_line = head.decode("utf-8", errors="replace").rstrip("\r\n")
+            except FileNotFoundError:
+                first_line = None
+            if first_line is not None:
+                marker = _GUIDE_MARKER.fullmatch(first_line)
+                if marker is None or int(marker[1]) >= RECORD_FORMAT_VERSION:
+                    return
+            part = log_dir / f".{GUIDE_FILENAME}.{uuid.uuid4().hex[:8]}.part"
+            try:
+                with open(part, "x", encoding="utf-8", opener=open_private) as f:
+                    _ = f.write(_GUIDE_TEXT.format(format_version=RECORD_FORMAT_VERSION))
+                if first_line is None:
+                    # Absent: publish without replacing, so a guide (or a
+                    # user's README) that appeared meanwhile is kept.
+                    _ = _publish(part, guide)
+                else:
+                    os.replace(part, guide)
+            finally:
+                part.unlink(missing_ok=True)
+        except Exception:
+            _ = report(
+                logger,
+                logging.DEBUG,
+                "Could not write the log guide in %s",
+                log_dir,
+                exc_info=True,
+            )
 
     def _announce_once(self, log_dir: Path) -> None:
         """One INFO after the first successful write: where the logs are.
@@ -762,6 +1003,7 @@ class LocalYamlLogSink:
 
         self._yaml_latch.succeeded()
         self._announce_once(filepath.parent)
+        self._seed_guide(filepath.parent)
         # Best-effort index append, kept separate so an index failure can
         # never lose the per-call record that was just written successfully.
         post_write_failures: list[tuple[FailureStage, Exception]] = []
@@ -821,16 +1063,23 @@ class LocalYamlLogSink:
         # (``partial_text`` for truncated, filtered or failed answers,
         # then ``response``, what a debugger usually wants), so the
         # head of the file is the whole story for most reads.
+        # The format stamps come first: a reader needs to know which format
+        # it holds before it interprets anything else.
         doc: dict[str, Any] = {  # pyright: ignore[reportExplicitAny]  # raw-llm — YAML log body dict
+            "format_version": RECORD_FORMAT_VERSION,
+            "llmkit_version": _installed_version(),
             "timestamp": record.started_at.isoformat(),
             "feature": record.feature,
             "label": record.label,
             "model": record.model,
             "provider": record.provider,
+            "transport": record.transport,
             "schema": record.schema,
             "run_id": record.run_id,
+            "process_id": _process_id.get(),
             "call_id": record.call_id,
             "attempt": record.attempt,
+            "repairs": _repair_count(record.requests),
             "cache_hit": record.cache_hit,
             "source_call_id": record.source_call_id,
             "temperature": record.temperature,
@@ -840,6 +1089,7 @@ class LocalYamlLogSink:
             "tool_calls": record.tool_calls,
             "usage": record.usage,
             "output_limit": record.output_limit,
+            "finish_reason": record.finish_reason,
             "native_finish_reason": record.native_finish_reason,
             "requested_service_tier": record.requested_service_tier,
             "served_service_tier": record.served_service_tier,
@@ -851,6 +1101,7 @@ class LocalYamlLogSink:
                 round(record.first_chunk_ms, 1) if record.first_chunk_ms is not None else None
             ),
             "approximate_cost": record.approximate_cost,
+            "error_type": _error_type(record.error),
             "error": record.error,
             "partial_text": record.partial_text,
             "response": cast("object", record.response),
@@ -884,7 +1135,9 @@ class LocalYamlLogSink:
                         default_flow_style=False,
                         sort_keys=False,
                         allow_unicode=True,
-                        width=120,
+                        # Never fold a long line: a phrase from a prompt must be
+                        # findable with grep in the file as written.
+                        width=_NO_FOLDING,
                     )
                 published = self._publish_closing_fallback(part, candidate, log_dir)
             except FileExistsError:
@@ -1002,8 +1255,10 @@ class LocalYamlLogSink:
         second line is the ISO ``started_at`` stamp — machine-built, no
         newlines — plus, when the record carries correlation fields, a
         ``call=<id[:8]> attempt=<n>`` suffix so retries of one logical call
-        are joinable from the file heads alone, and ``cache=hit`` after that
-        when the response cache answered the call. The first line's shape is
+        are joinable from the file heads alone, then ``repairs=<n>`` when the
+        attempt re-asked the model about a rejected answer (see
+        :func:`_repair_count`), and ``cache=hit`` after that when the response
+        cache answered the call. The first line's shape is
         pinned (``head -1`` tooling greps it); only line 2 gains suffixes.
         """
         status = "ERROR" if record.error else "ok"
@@ -1017,6 +1272,9 @@ class LocalYamlLogSink:
             correlation = f" | call={oneline(record.call_id)[:8]}"
             if record.attempt is not None:
                 correlation += f" attempt={record.attempt}"
+        repairs = _repair_count(record.requests)
+        if repairs:
+            correlation += f"{'' if correlation else ' |'} repairs={repairs}"
         if record.cache_hit:
             correlation += " cache=hit"
         return (
@@ -1043,7 +1301,8 @@ class LocalYamlLogSink:
         lost, a blank line left in its place).
 
         The line carries only the cross-call triage fields, ``cache_hit`` and a
-        stream's ``first_chunk_ms`` and the served service tier among them;
+        stream's ``first_chunk_ms``, the served service tier and ``transport``
+        (a fake's records stay filterable) among them;
         request-shaping knobs (temperature, max_tokens, reasoning_effort) and
         ``source_call_id`` are deliberately omitted to keep the index compact —
         they live in the per-call YAML. The requested service tier is the one
@@ -1071,9 +1330,23 @@ class LocalYamlLogSink:
                     round(record.first_chunk_ms, 1) if record.first_chunk_ms is not None else None
                 ),
                 "approximate_cost": record.approximate_cost,
-                "error": record.error,
+                # Bounded: the YAML body keeps the whole text.
+                "error": _index_error(record.error),
                 "requested_service_tier": record.requested_service_tier,
                 "served_service_tier": record.served_service_tier,
+                "repairs": _repair_count(record.requests),
+                "error_type": _error_type(record.error),
+                # Flat copies of the YAML's usage counts, so a token sum is one
+                # scan of the index.
+                "prompt_tokens": _usage_count(record.usage, "prompt_tokens"),
+                "completion_tokens": _usage_count(record.usage, "completion_tokens"),
+                "total_tokens": _usage_count(record.usage, "total_tokens"),
+                "process_id": _process_id.get(),
+                "transport": record.transport,
+                # Last, after every key older readers know: the format stamps
+                # the YAML body also carries, identical values.
+                "format_version": RECORD_FORMAT_VERSION,
+                "llmkit_version": _installed_version(),
             }
             # Serialize before opening so a serialization failure can't even
             # create/touch the index file. A lone surrogate (only ever inside a

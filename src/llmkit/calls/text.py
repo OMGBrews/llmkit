@@ -2,9 +2,10 @@
 
 The thinnest of the four: option merge, one transport call, one record built by
 :func:`~llmkit.calls._shared.build_text_record`, wrapped in the shared retry
-pass. A failed attempt logs ``response: None``, distinct from a successful
-empty completion's ``""`` — the streaming surface differs on purpose and logs
-its partial transcript instead.
+pass. An attempt that failed before an answer arrived logs ``response: None``,
+distinct from a successful empty completion's ``""``; an answer the caller's
+``on_result`` hook rejected is kept in ``response`` beside its ``error``. The
+streaming surface differs on purpose and logs its partial transcript instead.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from llmkit._types import ChatMessage, ReasoningEffort, ServiceTier
 from llmkit.calls._shared import (
     build_text_record,
     error_text,
+    failed_finish_reason,
     prepare_call,
     requested_tier,
     result_validation_budget,
@@ -172,10 +174,11 @@ async def text_llm_call(
         begin_queue_wait()
         started_at = datetime.now(UTC)
         start_t = time.monotonic()
-        # None until the transport returns: a failed attempt logs
-        # ``response: None`` (per the LLMCallRecord contract), distinct from
-        # a successful empty completion's ``response: ""``. The streaming
-        # path differs on purpose — it logs the partial transcript.
+        # None until the transport returns: an attempt that failed before an
+        # answer arrived logs ``response: None`` (per the LLMCallRecord
+        # contract), distinct from a successful empty completion's
+        # ``response: ""``; an answer ``on_result`` rejected keeps its text.
+        # The streaming path differs on purpose — it logs the partial transcript.
         text: str | None = None
         cost: float | None = None
         usage: TokenUsage | None = None
@@ -183,6 +186,7 @@ async def text_llm_call(
         diagnostics: OutputLimitDiagnostics | None = None
         partial_text: str | None = None
         native_finish_reason: str | None = None
+        finish_reason: str | None = None
         # What the transport actually sent, copied right after its await (see
         # :func:`llmkit._litellm.sent_temperature`); the caller's value until then.
         sent_temperature = args.temperature
@@ -190,7 +194,13 @@ async def text_llm_call(
         _litellm.begin_sent_temperature()
         tiers = _litellm.begin_service_tiers()
         try:
-            text, cost, counts, native_finish_reason = await _litellm.acompletion_text(
+            (
+                text,
+                cost,
+                counts,
+                native_finish_reason,
+                finish_reason,
+            ) = await _litellm.acompletion_text(
                 snapshot_prompt(prompt),
                 requests=requests,
                 temperature=args.temperature,
@@ -217,6 +227,7 @@ async def text_llm_call(
             # funnel already stamped what it sent.
             sent_temperature = _litellm.sent_temperature(sent_temperature)
             error = error_text(exc)
+            finish_reason = failed_finish_reason(exc, finish_reason)
             if isinstance(exc, OutputLimitError):
                 # ``response`` stays None: the cut-off text is not an answer,
                 # and is logged as ``partial_text`` instead.
@@ -261,6 +272,7 @@ async def text_llm_call(
                     output_limit=diagnostics,
                     partial_text=partial_text,
                     native_finish_reason=native_finish_reason,
+                    finish_reason=finish_reason,
                     requested_service_tier=tiers.requested,
                     served_service_tier=tiers.served,
                     requests=requests,

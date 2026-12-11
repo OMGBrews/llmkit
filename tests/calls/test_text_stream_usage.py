@@ -137,7 +137,7 @@ async def test_transport_requests_usage_on_the_stream(debits: list[int | None]) 
     assert items == [
         "he",
         "llo",
-        StreamedTextEnd(usage=WireUsage(11, 22, 33), approximate_cost=0.004),
+        StreamedTextEnd(usage=WireUsage(11, 22, 33), approximate_cost=0.004, finish_reason="stop"),
     ]
     assert debits == [33]
 
@@ -149,7 +149,10 @@ async def test_transport_falls_back_to_the_wrappers_usage(debits: list[int | Non
     )
     items, _request = await _drive(stream)
 
-    assert items == ["hi", StreamedTextEnd(usage=WireUsage(5, 6, 11), approximate_cost=None)]
+    assert items == [
+        "hi",
+        StreamedTextEnd(usage=WireUsage(5, 6, 11), approximate_cost=None, finish_reason="stop"),
+    ]
     assert debits == [11]
 
 
@@ -167,7 +170,9 @@ async def test_the_wrappers_placeholder_cost_is_not_recorded(debits: list[int | 
     items, _request = await _drive(stream)
 
     # Usage on a frame wins over the wrapper's; the placeholder cost is dropped.
-    assert items[-1] == StreamedTextEnd(usage=WireUsage(1, 2, 3), approximate_cost=None)
+    assert items[-1] == StreamedTextEnd(
+        usage=WireUsage(1, 2, 3), approximate_cost=None, finish_reason="stop"
+    )
     assert debits == [3]
 
 
@@ -179,7 +184,9 @@ async def test_transport_reports_nulls_when_the_provider_reports_nothing(
 
     assert items == [
         "hi",
-        StreamedTextEnd(usage=WireUsage(None, None, None), approximate_cost=None),
+        StreamedTextEnd(
+            usage=WireUsage(None, None, None), approximate_cost=None, finish_reason="stop"
+        ),
     ]
     assert debits == [None]
 
@@ -209,7 +216,10 @@ async def test_a_truncated_stream_yields_its_counts_before_raising(
         ):
             items.append(item)
 
-    assert items == ["partial", StreamedTextEnd(usage=WireUsage(4, 8, 12), approximate_cost=None)]
+    assert items == [
+        "partial",
+        StreamedTextEnd(usage=WireUsage(4, 8, 12), approximate_cost=None, finish_reason="length"),
+    ]
     diagnostics = caught.value.diagnostics
     assert diagnostics is not None
     assert diagnostics.completion_tokens == 8

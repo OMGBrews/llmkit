@@ -874,10 +874,11 @@ def _render_model_response(response: WireResponse, cache_usage: WireUsage) -> Mo
 
 @dataclass
 class _Invocations:
-    """Invocation count, the last delivered native reason, and the attempt's tiers."""
+    """Invocation count, the last delivered reasons, and the attempt's tiers."""
 
     count: int = 0
     native_finish_reason: str | None = None
+    finish_reason: str | None = None
     tiers: ServiceTiers = field(default_factory=ServiceTiers)
     cache_usage: WireUsage = field(default_factory=WireUsage)
 
@@ -928,6 +929,7 @@ async def _instructor_completion(
     )
     response = await _send(WireRequest(kwargs=kwargs, call=call, requests=requests))
     invocations.native_finish_reason = response.native_finish_reason
+    invocations.finish_reason = response.finish_reason
     # Each response overwrites: the record describes the last completion, as
     # it does for the native reason.
     invocations.tiers.served = response.service_tier
@@ -1505,7 +1507,7 @@ async def acompletion_structured[T: BaseModel](
     attempt: int | None = None,
     schema_repairs: int = DEFAULT_SCHEMA_REPAIRS,
     requests: list[RequestSnapshot] | None = None,
-) -> tuple[T, float | None, WireUsage, str, str | None]:
+) -> tuple[T, float | None, WireUsage, str, str | None, str | None]:
     """Structured completion via instructor pinned to the provider's mode.
 
     Uses ``create_with_completion`` so the parsed model *and* the raw
@@ -1551,7 +1553,8 @@ async def acompletion_structured[T: BaseModel](
     registered one), so calls in one program can go to different providers
     without changing the registration.
 
-    Returns ``(parsed, approximate_cost, usage, text, native_finish_reason)``, where ``usage`` is the
+    Returns ``(parsed, approximate_cost, usage, text, native_finish_reason,
+    finish_reason)``, the two reasons the last completion's, where ``usage`` is the
     completion's full :class:`~llmkit._transport.WireUsage` (each ``None`` when absent from normalized usage) for
     the call log, and ``text`` is the answer text instructor validated, which
     the response cache stores. Validation is strict JSON mode.
@@ -1684,6 +1687,7 @@ async def acompletion_structured[T: BaseModel](
                     model=litellm_model,
                     provider=provider.name,
                     native_finish_reason=invocations.native_finish_reason,
+                    finish_reason=invocations.finish_reason,
                     usage=failed_usage,
                     approximate_cost=failed_cost,
                 ) from e
@@ -1713,6 +1717,7 @@ async def acompletion_structured[T: BaseModel](
                 model=litellm_model,
                 provider=provider.name,
                 native_finish_reason=invocations.native_finish_reason,
+                finish_reason=invocations.finish_reason,
                 usage=failed_usage,
                 approximate_cost=failed_cost,
             ) from e
@@ -1732,6 +1737,7 @@ async def acompletion_structured[T: BaseModel](
         response.usage,
         text,
         invocations.native_finish_reason,
+        invocations.finish_reason,
     )
 
 
@@ -1887,7 +1893,7 @@ async def acompletion_text(
     call_id: str | None = None,
     attempt: int | None = None,
     requests: list[RequestSnapshot] | None = None,
-) -> tuple[str, float | None, WireUsage, str | None]:
+) -> tuple[str, float | None, WireUsage, str | None, str | None]:
     """Plain-text completion via LiteLLM.
 
     ``reasoning_effort`` controls provider thinking tokens, resolved against
@@ -1898,7 +1904,8 @@ async def acompletion_text(
     default sampling applies). ``provider`` is the provider this
     call runs on (``None`` builds the registered one).
 
-    Returns ``(text, approximate_cost, usage, native_finish_reason)``, ``usage`` being the
+    Returns ``(text, approximate_cost, usage, native_finish_reason, finish_reason)``,
+    the mapped ``finish_reason`` ``None`` for a response with no choice, ``usage`` being the
     :class:`~llmkit._transport.WireUsage` the call log records. The text is the first
     choice's message content coerced to a string via
     :func:`_coerce_text_content` (list content blocks joined; an empty string
@@ -1975,7 +1982,13 @@ async def acompletion_text(
     )
     # A response with no choice, or no content, is an empty answer.
     text = response.text if response.text is not None else ""
-    return text, response.cost, response.usage, response.native_finish_reason
+    return (
+        text,
+        response.cost,
+        response.usage,
+        response.native_finish_reason,
+        response.finish_reason,
+    )
 
 
 async def acompletion_tools(
@@ -2144,6 +2157,7 @@ class StreamedTextEnd:
     usage: WireUsage
     approximate_cost: float | None
     native_finish_reason: str | None = None
+    finish_reason: str | None = None
 
 
 def _chunk_tool_fragments(chunk: ModelResponseStream) -> tuple[WireToolFragment, ...]:
@@ -2525,7 +2539,10 @@ async def astream_text(
     # The terminal item precedes a truncation's raise, so a truncated attempt
     # records the same counts its error reports.
     yield StreamedTextEnd(
-        usage=usage, approximate_cost=cost, native_finish_reason=native_stop_reason
+        usage=usage,
+        approximate_cost=cost,
+        native_finish_reason=native_stop_reason,
+        finish_reason=stop_reason,
     )
     # Raised only once the stream ran out on its own, so its usage is already
     # debited; the text it carries has already reached the consumer.
