@@ -116,6 +116,7 @@ def test_index_jsonl_appends_one_documented_line_per_write(tmp_path: Path) -> No
         "completion_tokens",
         "total_tokens",
         "process_id",
+        "transport",
         "format_version",
         "llmkit_version",
     }

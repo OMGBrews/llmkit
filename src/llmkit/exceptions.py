@@ -444,6 +444,9 @@ class StructuredOutputError(LlmkitError):
             ``openai/gpt-4.1-mini``), or ``None``.
         provider: The provider name the call ran against, or ``None``.
         native_finish_reason: The last completion's native reason, where delivered.
+        finish_reason: The last completion's mapped (LiteLLM-normalized) reason,
+            where delivered; ``None`` for a response with no choices, and on
+            the compose lane, whose turn's reason is on the call record.
         usage: The token counts the provider reported for the failed attempt
             (on the structured lane, instructor's in-call total across its
             repair re-asks; on the compose lane, the final turn's), each
@@ -465,6 +468,7 @@ class StructuredOutputError(LlmkitError):
         native_finish_reason: str | None = None,
         usage: WireUsage | None = None,
         approximate_cost: float | None = None,
+        finish_reason: str | None = None,
     ) -> None:
         super().__init__(message)
         self.schema_name: str = schema_name
@@ -476,6 +480,7 @@ class StructuredOutputError(LlmkitError):
         self.native_finish_reason: str | None = native_finish_reason
         self.usage: WireUsage | None = usage
         self.approximate_cost: float | None = approximate_cost
+        self.finish_reason: str | None = finish_reason
 
     @override
     def __reduce__(self) -> tuple[object, tuple[object, ...]]:
@@ -494,6 +499,7 @@ class StructuredOutputError(LlmkitError):
                 native_finish_reason=self.native_finish_reason,
                 usage=self.usage,
                 approximate_cost=self.approximate_cost,
+                finish_reason=self.finish_reason,
             ),
             (),
         )

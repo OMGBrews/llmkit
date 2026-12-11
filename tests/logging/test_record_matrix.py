@@ -18,7 +18,9 @@ expects:
   ``tests/calls/test_request_history.py`` and ``test_input_snapshots.py``);
 * the ``index.jsonl`` line's key set, and its values equal to the YAML's on
   every shared key but ``file``;
-* the cell's own key states.
+* the cell's own key states, which always include ``finish_reason`` (the
+  mapped reason the attempt received, ``None`` where none arrived); every
+  record names ``transport: fake`` unless the cell bypassed the fake.
 
 The sync stream forms run through the same lanes; their abandonment is pinned
 in ``tests/runtime/test_sync_stream.py`` and they get no cells here.
@@ -162,7 +164,18 @@ def base_states(family: Family) -> dict[str, State]:
         "duration_ms": FLOAT,
         "requests": LIST,
         "prompt": eq("hi"),
+        "transport": eq("fake"),
     }
+
+
+def done(family: Family) -> State:
+    """The mapped reason of the clean answer :func:`_reply` gives *family*."""
+    return eq("tool_calls" if family in TOOL_LANES else "stop")
+
+
+#: The mapped reason of :func:`~tests.logging._record_disk.fake_answer`'s
+#: answer, which carries no tool calls on any lane.
+STOP = eq("stop")
 
 
 # --- Cells -------------------------------------------------------------------
@@ -181,6 +194,7 @@ type Outcome = Literal[
     "cache_hit",
     "rejected_cache_hit",
     "output_limit",
+    "content_filter",
     "mid_stream_failure",
     "abandoned_stream",
     "cancellation",
@@ -256,6 +270,7 @@ _TRUNCATED_RESPONSE: dict[Family, object] = {
     "tool": None,
     "tool_stream": {"text": _TRUNCATED, "tool_calls": []},
 }
+_FILTERED = "blocked part"
 _TRANSPORT: dict[Outcome, str] = {
     "rate_limit": "RateLimitError",
     "service_unavailable": "ServiceUnavailableError",
@@ -296,6 +311,7 @@ def _cells() -> list[Cell]:
                     tool_calls=eq([_TOOL_CALL]) if tool else NULL,
                     output_limit=NULL,
                     partial_text=NULL,
+                    finish_reason=done(family),
                 ),
                 header_cost="0.001",
             )
@@ -314,6 +330,7 @@ def _cells() -> list[Cell]:
                         queue_wait_ms=FLOAT,
                         response=eq(no_answer(family)),
                         tool_calls=NULL,
+                        finish_reason=NULL,
                     ),
                 )
             )
@@ -340,6 +357,7 @@ def _cells() -> list[Cell]:
                     ),
                     approximate_cost=eq(0.001),
                     partial_text=eq("not json"),
+                    finish_reason=STOP,
                 ),
             )
             if family == "structured"
@@ -354,6 +372,7 @@ def _cells() -> list[Cell]:
                     error=eq("ValueError: rejected"),
                     response=eq(_SUCCESS_RESPONSE[family]),
                     usage=eq(_EMPTY_USAGE),
+                    finish_reason=STOP,
                 ),
             )
             if family in ("structured", "text")
@@ -371,6 +390,7 @@ def _cells() -> list[Cell]:
                     first_chunk_ms=_first_chunk(family),
                     # The rejected round's raw arguments.
                     partial_text=eq("{"),
+                    finish_reason=eq("tool_calls"),
                 ),
             )
             if tool
@@ -385,6 +405,7 @@ def _cells() -> list[Cell]:
                     error=NULL,
                     tool_calls=tool_calls_named("call_1"),
                     response=MAPPING,
+                    finish_reason=eq("tool_calls"),
                 ),
                 reason=(
                     "ok by design: parse_tool_calls (calls/_shared.py) drops the "
@@ -406,6 +427,7 @@ def _cells() -> list[Cell]:
                         {
                             "error": transport_error("InternalServerError"),
                             "attempt": eq(1),
+                            "finish_reason": NULL,
                         },
                     ),
                     Expect(
@@ -415,6 +437,7 @@ def _cells() -> list[Cell]:
                             "attempt": eq(2),
                             "call_id": same_as("call_id", 0),
                             "response": MAPPING if tool or family == "structured" else eq("ok"),
+                            "finish_reason": done(family),
                         },
                     ),
                 ),
@@ -426,7 +449,10 @@ def _cells() -> list[Cell]:
                 family,
                 "cache_hit",
                 (
-                    Expect("ok", {"cache_hit": eq(False), "queue_wait_ms": FLOAT}),
+                    Expect(
+                        "ok",
+                        {"cache_hit": eq(False), "queue_wait_ms": FLOAT, "finish_reason": STOP},
+                    ),
                     Expect(
                         "ok",
                         {
@@ -437,6 +463,8 @@ def _cells() -> list[Cell]:
                             "source_call_id": same_as("call_id", 0),
                             "error": NULL,
                             "response": eq(_SUCCESS_RESPONSE[family]),
+                            # No completion reached this pass.
+                            "finish_reason": NULL,
                         },
                     ),
                 ),
@@ -463,6 +491,7 @@ def _cells() -> list[Cell]:
                             "usage": NULL,
                             "queue_wait_ms": NULL,
                             "source_call_id": matches(r"[0-9a-f]{32}"),
+                            "finish_reason": NULL,
                         },
                     ),
                     Expect(
@@ -474,6 +503,7 @@ def _cells() -> list[Cell]:
                             "error": NULL,
                             "queue_wait_ms": FLOAT,
                             "response": eq(_SUCCESS_RESPONSE[family]),
+                            "finish_reason": STOP,
                         },
                     ),
                 ),
@@ -495,6 +525,20 @@ def _cells() -> list[Cell]:
                     output_limit=MAPPING,
                     partial_text=eq(_TRUNCATED),
                     response=eq(_TRUNCATED_RESPONSE[family]),
+                    finish_reason=eq("length"),
+                ),
+            )
+        )
+        cells.append(
+            Cell(
+                family,
+                "content_filter",
+                one(
+                    "ERROR",
+                    error=matches(r"ContentFilterError: .+"),
+                    partial_text=eq(_FILTERED),
+                    finish_reason=eq("content_filter"),
+                    output_limit=NULL,
                 ),
             )
         )
@@ -510,6 +554,9 @@ def _cells() -> list[Cell]:
                         if family == "text_stream"
                         else {"text": "partial", "tool_calls": []}
                     ),
+                    finish_reason=NULL,
+                    # The private seam is below the fake: nothing was installed.
+                    transport=eq("provider"),
                 ),
                 reason="driven through the private stream seam: the fake fails only before chunk 1",
             )
@@ -527,6 +574,7 @@ def _cells() -> list[Cell]:
                         "a " if family == "text_stream" else {"text": "a ", "tool_calls": []}
                     ),
                     first_chunk_ms=FLOAT,
+                    finish_reason=NULL,
                 ),
             )
             if family in STREAMS
@@ -541,6 +589,7 @@ def _cells() -> list[Cell]:
                     error=eq(STREAM_ABANDONED_ERROR if family in STREAMS else "CancelledError"),
                     response=eq(no_answer(family)),
                     usage=NULL,
+                    finish_reason=NULL,
                 ),
             )
         )
@@ -555,6 +604,7 @@ def _cells() -> list[Cell]:
                     usage=NULL,
                     approximate_cost=NULL,
                     label=eq("target"),
+                    finish_reason=NULL,
                 ),
             )
         )
@@ -567,6 +617,8 @@ def _cells() -> list[Cell]:
                     error=NULL,
                     response=MAPPING,
                     tool_calls=LIST,
+                    # A compose answer is text, not tool calls.
+                    finish_reason=STOP,
                 ),
                 overrides={
                     "schema": eq("tools+OkSchema"),
@@ -686,6 +738,11 @@ async def _drive_output_limit(family: Family) -> None:
         await _expect_raise(call(family, label=_LABEL))
 
 
+async def _drive_content_filter(family: Family) -> None:
+    with install(lambda _r: Reply.text(_FILTERED, finish_reason="content_filter")):
+        await _expect_raise(call(family, label=_LABEL))
+
+
 async def _drive_mid_stream(family: Family) -> None:
     def seam(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
         async def gen() -> AsyncIterator[str]:
@@ -763,6 +820,7 @@ DRIVERS: dict[Outcome, Callable[[Family], Awaitable[None]]] = {
     "cache_hit": _drive_cache_hit,
     "rejected_cache_hit": _drive_rejected_cache_hit,
     "output_limit": _drive_output_limit,
+    "content_filter": _drive_content_filter,
     "mid_stream_failure": _drive_mid_stream,
     "abandoned_stream": _drive_abandoned,
     "cancellation": _drive_cancellation,
@@ -779,6 +837,7 @@ def check_cell(cell: Cell, records: list[DiskRecord]) -> None:
     if len(records) > 1 and cell.outcome in ("retry_attempt", "rejected_cache_hit"):
         assert len({r.body["call_id"] for r in records}) == 1
     for record, expect in zip(records, cell.expects, strict=True):
+        assert "finish_reason" in expect.states, f"{cell.id}: every record pins finish_reason"
         assert record.status == expect.status, record.header[0]
         states = {**base_states(cell.family), **cell.overrides, **expect.states}
         failures = {

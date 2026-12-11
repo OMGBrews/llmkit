@@ -330,6 +330,7 @@ def test_unscoped_record_keeps_the_pre_run_id_shape(tmp_path: Path) -> None:
         "completion_tokens",
         "total_tokens",
         "process_id",
+        "transport",
         "format_version",
         "llmkit_version",
     }

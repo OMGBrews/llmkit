@@ -20,10 +20,12 @@ from llmkit._snapshot import snapshot_data, snapshot_prompt
 from llmkit._types import ChatMessage, ReasoningEffort, ServiceTier
 from llmkit.calls._shared import (
     error_text,
+    failed_finish_reason,
     fallback_log_dump,
     guard_output_schema,
     logger,
     prepare_call,
+    record_transport,
     requested_tier,
     resolve_model_and_provider,
     result_validation_budget,
@@ -282,6 +284,7 @@ async def structured_llm_call[T: BaseModel](
         diagnostics: OutputLimitDiagnostics | None = None
         partial_text: str | None = None
         native_finish_reason: str | None = None
+        finish_reason: str | None = None
         # What the transport actually sent, copied right after its await (see
         # :func:`llmkit._litellm.sent_temperature`); the caller's value until then.
         sent_temperature = args.temperature
@@ -295,6 +298,7 @@ async def structured_llm_call[T: BaseModel](
                 counts,
                 text,
                 native_finish_reason,
+                finish_reason,
             ) = await _litellm.acompletion_structured(
                 snapshot_prompt(prompt),
                 output_schema,
@@ -330,6 +334,7 @@ async def structured_llm_call[T: BaseModel](
             # names the underlying error, as the other lanes do, the way the
             # retry layer classifies it.
             error = error_text(underlying_provider_error(exc))
+            finish_reason = failed_finish_reason(exc, finish_reason)
             if isinstance(exc, OutputLimitError):
                 # ``None`` for a directly constructed error: no fields logged.
                 diagnostics = exc.diagnostics
@@ -396,6 +401,8 @@ async def structured_llm_call[T: BaseModel](
                     native_finish_reason=native_finish_reason,
                     requested_service_tier=tiers.requested,
                     served_service_tier=tiers.served,
+                    transport=record_transport(),
+                    finish_reason=finish_reason,
                 )
             )
 
@@ -446,6 +453,7 @@ async def structured_llm_call[T: BaseModel](
                 cache_hit=True,
                 source_call_id=source_call_id,
                 requested_service_tier=requested_tier(args),
+                transport=record_transport(),
             )
         )
 

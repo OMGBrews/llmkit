@@ -25,7 +25,8 @@ lives here so the next family added does not become another copy:
   construction shared by the text and streaming surfaces, and the effective
   model/provider resolution every family records;
 * :func:`error_text` — the ``error`` string every family records for a failed
-  attempt;
+  attempt; :func:`record_transport` and :func:`failed_finish_reason` — the
+  ``transport`` and a failed attempt's ``finish_reason`` every family records;
 * :func:`parse_tool_calls` — narrowing a round's raw provider tool calls,
   shared by the buffered and streaming tool surfaces so the salvage contract
   (well-formed calls survive a partly malformed round) is written once.
@@ -54,6 +55,7 @@ from pydantic import BaseModel
 
 from llmkit._diagnostics import report
 from llmkit._snapshot import snapshot_data, snapshot_prompt
+from llmkit._transport import active_double
 from llmkit._types import (
     AssistantToolMessage,
     ChatMessage,
@@ -65,6 +67,7 @@ from llmkit._types import (
 from llmkit.cache import LLMCache, LLMCacheEntry, get_llm_cache
 from llmkit.cache.read_through import CacheDecodeError, cache_key_or_none, read_through
 from llmkit.exceptions import (
+    FinishReasonError,
     OutputLimitDiagnostics,
     OutputLimitError,
     ResultValidationError,
@@ -784,6 +787,34 @@ def error_text(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
 
 
+def record_transport() -> str:
+    """The record's ``transport``: ``"fake"`` under an installed fake, else ``"provider"``.
+
+    Read when the record is built, by every family's builder, so records a
+    test run writes through :mod:`llmkit.testing` never read as provider calls.
+    """
+    return "fake" if active_double() is not None else "provider"
+
+
+def failed_finish_reason(exc: BaseException, delivered: str | None) -> str | None:
+    """A failed attempt's ``finish_reason``: the one *exc* carries, else *delivered*.
+
+    A truncation, a filtered or provider-failed answer, and a structured
+    answer that failed validation each carry the mapped reason of the
+    completion they rejected. Any other failure keeps the reason the attempt
+    had already received (*delivered*): a hook that rejected a clean answer, a
+    tool round whose arguments failed to parse, or ``None`` when no response
+    arrived.
+    """
+    if isinstance(exc, OutputLimitError):
+        carried = exc.diagnostics.finish_reason if exc.diagnostics is not None else None
+    elif isinstance(exc, (FinishReasonError, StructuredOutputError)):
+        carried = exc.finish_reason
+    else:
+        carried = None
+    return carried if carried is not None else delivered
+
+
 #: How much of an unserializable answer's ``repr`` :func:`fallback_log_dump`
 #: keeps, so one odd object cannot bloat a record.
 FALLBACK_REPR_LIMIT = 500
@@ -885,6 +916,7 @@ def build_text_record(
     output_limit: OutputLimitDiagnostics | None = None,
     partial_text: str | None = None,
     native_finish_reason: str | None = None,
+    finish_reason: str | None = None,
     first_chunk_at: float | None = None,
     requested_service_tier: str | None = None,
     served_service_tier: str | None = None,
@@ -916,7 +948,9 @@ def build_text_record(
     ``output_limit`` and ``partial_text`` fields, and its token counts become
     ``usage`` when the caller passes none, as on the structured path.
     ``partial_text`` also carries filtered or failed text when no output limit
-    occurred; ``native_finish_reason`` preserves the provider reason where delivered.
+    occurred; ``native_finish_reason`` preserves the provider reason where delivered,
+    and ``finish_reason`` the mapped one. ``transport`` is stamped here
+    (:func:`record_transport`).
     ``first_chunk_at`` is the :func:`time.monotonic` instant a streamed
     attempt's first wire frame arrived, recorded as ``first_chunk_ms`` from
     ``start_t``; ``None`` (every buffered call, every hit) records ``None``.
@@ -965,6 +999,8 @@ def build_text_record(
         first_chunk_ms=(first_chunk_at - start_t) * 1000 if first_chunk_at is not None else None,
         requested_service_tier=requested_service_tier,
         served_service_tier=served_service_tier,
+        transport=record_transport(),
+        finish_reason=finish_reason,
     )
 
 

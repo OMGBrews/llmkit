@@ -1065,6 +1065,7 @@ class LocalYamlLogSink:
             "label": record.label,
             "model": record.model,
             "provider": record.provider,
+            "transport": record.transport,
             "schema": record.schema,
             "run_id": record.run_id,
             "process_id": _process_id.get(),
@@ -1080,6 +1081,7 @@ class LocalYamlLogSink:
             "tool_calls": record.tool_calls,
             "usage": record.usage,
             "output_limit": record.output_limit,
+            "finish_reason": record.finish_reason,
             "native_finish_reason": record.native_finish_reason,
             "requested_service_tier": record.requested_service_tier,
             "served_service_tier": record.served_service_tier,
@@ -1291,7 +1293,8 @@ class LocalYamlLogSink:
         lost, a blank line left in its place).
 
         The line carries only the cross-call triage fields, ``cache_hit`` and a
-        stream's ``first_chunk_ms`` and the served service tier among them;
+        stream's ``first_chunk_ms``, the served service tier and ``transport``
+        (a fake's records stay filterable) among them;
         request-shaping knobs (temperature, max_tokens, reasoning_effort) and
         ``source_call_id`` are deliberately omitted to keep the index compact —
         they live in the per-call YAML. The requested service tier is the one
@@ -1331,6 +1334,7 @@ class LocalYamlLogSink:
                 "completion_tokens": _usage_count(record.usage, "completion_tokens"),
                 "total_tokens": _usage_count(record.usage, "total_tokens"),
                 "process_id": _process_id.get(),
+                "transport": record.transport,
                 # Last, after every key older readers know: the format stamps
                 # the YAML body also carries, identical values.
                 "format_version": RECORD_FORMAT_VERSION,

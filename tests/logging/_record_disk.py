@@ -60,6 +60,7 @@ YAML_KEYS: tuple[str, ...] = (
     "label",
     "model",
     "provider",
+    "transport",
     "schema",
     "run_id",
     "process_id",
@@ -75,6 +76,7 @@ YAML_KEYS: tuple[str, ...] = (
     "tool_calls",
     "usage",
     "output_limit",
+    "finish_reason",
     "native_finish_reason",
     "requested_service_tier",
     "served_service_tier",
@@ -116,6 +118,7 @@ INDEX_KEYS: tuple[str, ...] = (
     "completion_tokens",
     "total_tokens",
     "process_id",
+    "transport",
     "format_version",
     "llmkit_version",
 )

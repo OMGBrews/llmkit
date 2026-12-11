@@ -65,10 +65,10 @@ class _Counting:
 
     async def text(
         self, *_a: object, **_k: object
-    ) -> tuple[str, float | None, WireUsage, str | None]:
+    ) -> tuple[str, float | None, WireUsage, str | None, str | None]:
         """The same answers through the private ``acompletion_text`` seam."""
         self.calls += 1
-        return f"answer-{self.calls}", None, WireUsage(), None
+        return f"answer-{self.calls}", None, WireUsage(), None, "stop"
 
 
 # --- configure_llm_cache ---------------------------------------------------

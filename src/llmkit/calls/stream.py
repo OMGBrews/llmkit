@@ -33,6 +33,7 @@ from llmkit.calls._shared import (
     build_text_record,
     cache_and_key,
     error_text,
+    failed_finish_reason,
     prepare_call,
     requested_tier,
     resolve_model_and_provider,
@@ -392,6 +393,7 @@ async def _stream_once(
     diagnostics: OutputLimitDiagnostics | None = None
     partial_text: str | None = None
     native_finish_reason: str | None = None
+    finish_reason: str | None = None
     usage: TokenUsage | None = None
     approximate_cost: float | None = None
     # What the transport actually sent, copied once, before the first yield:
@@ -439,6 +441,7 @@ async def _stream_once(
                 usage = token_usage_from_wire(chunk.usage)
                 approximate_cost = chunk.approximate_cost
                 native_finish_reason = chunk.native_finish_reason
+                finish_reason = chunk.finish_reason
                 continue
             if chunk:
                 accumulated.append(chunk)
@@ -456,6 +459,7 @@ async def _stream_once(
         raise
     except Exception as exc:
         error = error_text(exc)
+        finish_reason = failed_finish_reason(exc, finish_reason)
         if isinstance(exc, OutputLimitError):
             # Unlike the buffered lane, ``response`` keeps the transcript the
             # consumer already received; ``partial_text`` repeats it.
@@ -499,6 +503,7 @@ async def _stream_once(
             output_limit=diagnostics,
             partial_text=partial_text,
             native_finish_reason=native_finish_reason,
+            finish_reason=finish_reason,
             requests=requests,
             first_chunk_at=first_chunk_at,
             requested_service_tier=tiers.requested,

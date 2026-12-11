@@ -8,6 +8,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Records say whether a fake answered.** `LLMCallRecord.transport` is
+  `"fake"` when an `llmkit.testing` fake was installed when the record was
+  built and `"provider"` otherwise, on every lane, cache hits included
+  (`None` only on a directly constructed record). Records a test run writes
+  no longer read as real provider calls. The default sink writes it in the
+  YAML body after `provider` and on the `index.jsonl` line just before
+  `format_version`.
+- **The mapped finish reason is recorded.** `LLMCallRecord.finish_reason`
+  carries LiteLLM's normalized reason (`stop`, `length`, `tool_calls`,
+  `content_filter`, ...) on every lane wherever the transport delivered one:
+  clean, truncated, filtered, provider-failed and validation-failed attempts.
+  It is `None` for a response with no choices, an attempt that failed before a
+  response, an abandoned stream and a cache hit, so a degenerate no-choice
+  answer or an unexpected reason no longer reads as a plain clean `ok`. The
+  YAML body carries it just before `native_finish_reason`; `index.jsonl` does
+  not. `StructuredOutputError.finish_reason` carries the rejected
+  completion's mapped reason on the structured lane.
 - **The log record format is versioned, and every record says so.** The
   default sink's YAML body and `index.jsonl` keys are now a documented
   contract that only grows (see the README's "The record format is a versioned

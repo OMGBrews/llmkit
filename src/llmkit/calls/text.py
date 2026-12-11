@@ -19,6 +19,7 @@ from llmkit._types import ChatMessage, ReasoningEffort, ServiceTier
 from llmkit.calls._shared import (
     build_text_record,
     error_text,
+    failed_finish_reason,
     prepare_call,
     requested_tier,
     result_validation_budget,
@@ -185,6 +186,7 @@ async def text_llm_call(
         diagnostics: OutputLimitDiagnostics | None = None
         partial_text: str | None = None
         native_finish_reason: str | None = None
+        finish_reason: str | None = None
         # What the transport actually sent, copied right after its await (see
         # :func:`llmkit._litellm.sent_temperature`); the caller's value until then.
         sent_temperature = args.temperature
@@ -192,7 +194,13 @@ async def text_llm_call(
         _litellm.begin_sent_temperature()
         tiers = _litellm.begin_service_tiers()
         try:
-            text, cost, counts, native_finish_reason = await _litellm.acompletion_text(
+            (
+                text,
+                cost,
+                counts,
+                native_finish_reason,
+                finish_reason,
+            ) = await _litellm.acompletion_text(
                 snapshot_prompt(prompt),
                 requests=requests,
                 temperature=args.temperature,
@@ -219,6 +227,7 @@ async def text_llm_call(
             # funnel already stamped what it sent.
             sent_temperature = _litellm.sent_temperature(sent_temperature)
             error = error_text(exc)
+            finish_reason = failed_finish_reason(exc, finish_reason)
             if isinstance(exc, OutputLimitError):
                 # ``response`` stays None: the cut-off text is not an answer,
                 # and is logged as ``partial_text`` instead.
@@ -263,6 +272,7 @@ async def text_llm_call(
                     output_limit=diagnostics,
                     partial_text=partial_text,
                     native_finish_reason=native_finish_reason,
+                    finish_reason=finish_reason,
                     requested_service_tier=tiers.requested,
                     served_service_tier=tiers.served,
                     requests=requests,

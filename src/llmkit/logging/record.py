@@ -179,8 +179,18 @@ class LLMCallRecord:
     already delivered to the consumer. Reasoning tokens may contribute to
     counts without appearing in the partial text.
 
-    ``native_finish_reason`` is the provider's reason where the transport
-    delivered it; ``None`` does not prove the provider supplied no reason.
+    ``finish_reason`` is LiteLLM's mapped (normalized) finish reason of the
+    attempt's last completion — ``"stop"``, ``"length"``, ``"tool_calls"``,
+    ``"content_filter"`` and so on — wherever the transport delivered one:
+    on a clean answer, a truncation, a filtered or provider-failed answer,
+    and an answer that failed validation or a hook. It is ``None`` where no
+    reason arrived: a degenerate response with no choices, an attempt that
+    failed before a response, an abandoned stream, and a cache hit. A clean
+    ``error`` beside an unexpected reason (``"tool_calls"`` on a text call)
+    or a ``None`` one is how an answer the provider did not finish normally
+    reads. ``native_finish_reason`` is the provider's reason where the
+    transport delivered it; ``None`` does not prove the provider supplied no
+    reason.
     The YAML body carries these diagnostics, tools and usage; ``index.jsonl``
     omits them to keep its compact scan shape.
 
@@ -204,6 +214,14 @@ class LLMCallRecord:
     ``ON_DEMAND`` and Anthropic's ``fast`` never equal a requested tier
     name. A cache hit records the requested tier and a ``None`` served
     tier. Both fields are in the YAML body and the index line.
+
+    ``transport`` says what answered the attempt: ``"fake"`` when an
+    :mod:`llmkit.testing` fake transport was installed when the record was
+    built, ``"provider"`` otherwise — so records written by a test run read
+    differently from real provider calls in a shared log folder. Every call
+    lane stamps it, cache hits included (a hit under a fake reads
+    ``"fake"``); it is ``None`` only on a directly constructed record. It is
+    in the YAML body and the index line.
     """
 
     started_at: datetime
@@ -236,3 +254,5 @@ class LLMCallRecord:
     requested_service_tier: str | None = None
     served_service_tier: str | None = None
     requests: list[RequestSnapshot] = field(default_factory=list)
+    transport: str | None = None
+    finish_reason: str | None = None
