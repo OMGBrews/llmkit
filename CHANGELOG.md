@@ -8,6 +8,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The log record format is versioned, and every record says so.** The
+  default sink's YAML body and `index.jsonl` keys are now a documented
+  contract that only grows (see the README's "The record format is a versioned
+  contract"). Every YAML body opens with, and every index line ends with,
+  `format_version` (an integer, `1`, exported as
+  `llmkit.logging.RECORD_FORMAT_VERSION`; it changes only when a key is
+  removed, renamed, retyped or moved within the index line, or header line 1
+  changes shape) and `llmkit_version` (the installed `omg-llmkit` version).
+  A parser that pins the index line's key set sees new keys at its end.
+- **A repaired answer is visible without opening the record.** `repairs`, in
+  the YAML body after `attempt`, on the index line and, when not zero, as a
+  `repairs=<n>` suffix on header line 2, counts the requests in an attempt
+  that re-asked the model about an answer it rejected. A structured call whose
+  first answer failed validation and whose repair succeeded used to read
+  `# ok` with nothing near the top to say so; `grep -l 'repairs=' *.yaml` now
+  lists every such attempt. A refused-temperature reissue is not counted.
+- **A reader's guide in every log folder.** The default sink writes a short
+  `README.md` into each folder it writes records to, after the first
+  successful write there, so an agent opening the folder cold learns that a
+  file is one attempt, the header's shape, where rejected answers are, and a
+  few `grep`/`jq` recipes. Its first line is a marker naming the record format;
+  the sink replaces the file only when that marker names an older format, and
+  never touches a `README.md` without it. It is created `0o600` on POSIX and
+  is never pruned.
+
 - **Provider cache token counts in usage.** `TokenUsage` and
   `LLMCallRecord.usage` now carry `cache_write_tokens` and `cached_read_tokens`
   through structured, buffered text/tool and streamed text/tool calls and their

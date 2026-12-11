@@ -49,6 +49,11 @@ network service. The most security-relevant surfaces are:
   seeds a `.gitignore` when the directory has none, whoever created the
   directory, to reduce accidental commits; this is best effort, does not
   untrack files already committed, and does not prevent forced staging.
+  In every directory it writes records to, the sink also writes a short
+  reader's guide, `README.md`, created with mode `0o600` like the log files.
+  It holds no call data, only a description of the record format. The sink
+  replaces it only when its first line is llmkit's marker naming an older
+  record format, and never touches a `README.md` without that marker.
   When that project folder cannot hold files (a file in its way, a read-only
   project, a deleted current directory), the default sink writes to the
   per-user state directory instead, with one WARNING naming the per-user
@@ -66,8 +71,9 @@ network service. The most security-relevant surfaces are:
 - **Log retention** defaults to 30 days, with best-effort cleanup after
   successful writes, at most once per hour. Inactive applications can leave
   old logs indefinitely, and deletion failures can also leave files behind.
-  The active `index.jsonl` is not age-pruned, and cleanup removes only files
-  whose names llmkit generates, never other files in the log directory.
+  The active `index.jsonl` and the reader's guide `README.md` are not
+  age-pruned, and cleanup removes only files whose names llmkit generates,
+  never other files in the log directory.
   Applications requiring a fixed
   deletion deadline need their own cleanup policy. `LLMKIT_LOG_RETENTION_DAYS`
   changes the default without a code change; an invalid value turns age

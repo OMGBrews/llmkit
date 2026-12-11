@@ -110,6 +110,9 @@ def test_index_jsonl_appends_one_documented_line_per_write(tmp_path: Path) -> No
         "error",
         "requested_service_tier",
         "served_service_tier",
+        "repairs",
+        "format_version",
+        "llmkit_version",
     }
     assert set(first.keys()) == expected_keys
     assert first["file"] == p1.name

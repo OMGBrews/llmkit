@@ -50,10 +50,10 @@ SCHEMA: dict[Family, str] = {
 
 #: The YAML body keys, in ``LocalYamlLogSink.write_with_outcome`` order
 #: (``library/src/llmkit/logging/local_yaml.py``). One constant: a key added to
-#: or removed from the record changes it here, once. If the companion audit
-#: ``audit-logs-written-for-agents`` lands ``format_version`` and
-#: ``llmkit_version``, they join this tuple.
+#: or removed from the record changes it here, once.
 YAML_KEYS: tuple[str, ...] = (
+    "format_version",
+    "llmkit_version",
     "timestamp",
     "feature",
     "label",
@@ -63,6 +63,7 @@ YAML_KEYS: tuple[str, ...] = (
     "run_id",
     "call_id",
     "attempt",
+    "repairs",
     "cache_hit",
     "source_call_id",
     "temperature",
@@ -106,6 +107,9 @@ INDEX_KEYS: tuple[str, ...] = (
     "error",
     "requested_service_tier",
     "served_service_tier",
+    "repairs",
+    "format_version",
+    "llmkit_version",
 )
 
 #: Header line 1, as ``LocalYamlLogSink._summary_header`` builds it.
@@ -235,6 +239,8 @@ def check_contract(record: DiskRecord) -> None:
     line_2 = (
         f"# {body['timestamp']} | call={cast('str', body['call_id'])[:8]} attempt={body['attempt']}"
     )
+    if body["repairs"]:
+        line_2 += f" repairs={body['repairs']}"
     if body["cache_hit"]:
         line_2 += " cache=hit"
     assert record.header[1] == line_2

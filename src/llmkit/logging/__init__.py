@@ -54,6 +54,7 @@ from llmkit.logging._policy import LogDeliveryPolicy
 from llmkit.logging.local_yaml import (
     DEFAULT_MAX_INDEX_BYTES,
     DEFAULT_RETENTION_DAYS,
+    RECORD_FORMAT_VERSION,
     LocalYamlLogSink,
 )
 from llmkit.logging.record import INDEX_FILENAME, LLMCallRecord, RequestSnapshot
@@ -72,6 +73,7 @@ __all__ = [
     "DEFAULT_MAX_INDEX_BYTES",
     "DEFAULT_RETENTION_DAYS",
     "INDEX_FILENAME",
+    "RECORD_FORMAT_VERSION",
     "LOG_DIR_ENV_VAR",
     "LOG_ENV_VAR",
     "LOG_RETENTION_ENV_VAR",

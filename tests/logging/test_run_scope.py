@@ -324,6 +324,9 @@ def test_unscoped_record_keeps_the_pre_run_id_shape(tmp_path: Path) -> None:
         "first_chunk_ms",
         "requested_service_tier",
         "served_service_tier",
+        "repairs",
+        "format_version",
+        "llmkit_version",
     }
     assert [key for key in line if key not in added_since_legacy] == _LEGACY_INDEX_KEYS
 

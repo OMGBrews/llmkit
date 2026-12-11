@@ -59,6 +59,7 @@ from llmkit import (
 from llmkit.capture import record_call
 from llmkit.logging import INDEX_FILENAME, write_llm_log
 from llmkit.logging._paths import is_prunable_name, open_private
+from llmkit.logging.local_yaml import GUIDE_FILENAME
 from tests._support import make_record as _record
 
 _POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="permission bits are POSIX-only")
@@ -783,6 +784,9 @@ def test_every_name_the_sink_generates_is_prunable(
     [part] = list(tmp_path.glob(".*.part"))
     generated = {record_path.name, rotated.name, part.name}
     assert {name for name in generated if not is_prunable_name(name)} == set()
+    # The reader's guide is the one generated name retention keeps.
+    assert (tmp_path / GUIDE_FILENAME).exists()
+    assert not is_prunable_name(GUIDE_FILENAME)
 
 
 def test_rotation_already_done_by_another_process_is_not_a_failure(
@@ -929,7 +933,7 @@ def test_published_record_leaves_no_part_file(tmp_path: Path) -> None:
     path = LocalYamlLogSink(tmp_path).write_returning_path(_record())
     assert path is not None
     assert yaml.safe_load(path.read_text())["feature"] == "extraction"
-    assert {p.name for p in tmp_path.iterdir()} == {INDEX_FILENAME, path.name}
+    assert {p.name for p in tmp_path.iterdir()} == {INDEX_FILENAME, GUIDE_FILENAME, path.name}
 
 
 def test_publish_without_hard_links_still_writes_whole_file(
@@ -945,7 +949,7 @@ def test_publish_without_hard_links_still_writes_whole_file(
     path = LocalYamlLogSink(tmp_path).write_returning_path(_record())
     assert path is not None
     assert yaml.safe_load(path.read_text())["feature"] == "extraction"
-    assert {p.name for p in tmp_path.iterdir()} == {INDEX_FILENAME, path.name}
+    assert {p.name for p in tmp_path.iterdir()} == {INDEX_FILENAME, GUIDE_FILENAME, path.name}
     if os.name == "posix":
         assert path.stat().st_mode & 0o777 == 0o600
 
@@ -986,7 +990,8 @@ def test_publish_without_hard_links_shows_no_yaml_until_it_is_complete(
     seen: list[list[Path]] = []
 
     def _observe_then_replace(src: str, dst: str) -> None:
-        seen.append(sorted(tmp_path.glob("*.yaml")))
+        if str(dst).endswith(".yaml"):  # not the reader's guide, published the same way
+            seen.append(sorted(tmp_path.glob("*.yaml")))
         real_replace(src, dst)
 
     monkeypatch.setattr("llmkit.logging.local_yaml.os.link", _no_links)
@@ -1190,5 +1195,6 @@ def test_creation_modes_say_nothing_about_privacy_on_windows(tmp_path: Path) -> 
         "dir": oct(log_dir.stat().st_mode & 0o777),
         "record": oct(path.stat().st_mode & 0o777),
         "index": oct((log_dir / INDEX_FILENAME).stat().st_mode & 0o777),
+        "guide": oct((log_dir / GUIDE_FILENAME).stat().st_mode & 0o777),
     }
-    assert modes == {"dir": "0o777", "record": "0o666", "index": "0o666"}
+    assert modes == {"dir": "0o777", "record": "0o666", "index": "0o666", "guide": "0o666"}
