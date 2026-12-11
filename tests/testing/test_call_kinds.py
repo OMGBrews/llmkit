@@ -83,7 +83,13 @@ async def test_structured_async() -> None:
         result = await structured_llm_call("summarize", output_schema=Summary, feature="sum")
     assert result.model_dump() == {"title": "t", "score": 3}
     assert [request.kind for request in fake.requests] == ["structured"]
-    assert records[0].usage == {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
+    assert records[0].usage == {
+        "prompt_tokens": 5,
+        "completion_tokens": 7,
+        "total_tokens": 12,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
     assert records[0].approximate_cost == 0.25
 
 
@@ -98,7 +104,13 @@ async def test_text_async() -> None:
     with install(_answer) as fake, capture_llm_records() as records:
         assert await text_llm_call("say hi", feature="greet") == "hello there world"
     assert [request.kind for request in fake.requests] == ["text"]
-    assert records[0].usage == {"prompt_tokens": 1, "completion_tokens": 3, "total_tokens": 4}
+    assert records[0].usage == {
+        "prompt_tokens": 1,
+        "completion_tokens": 3,
+        "total_tokens": 4,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
 
 
 def test_text_sync() -> None:
@@ -135,7 +147,13 @@ async def test_text_stream_records_usage_and_cost() -> None:
         chunks = await _collect_text_stream()
     assert chunks == ["hel", "lo"]
     assert records[0].schema == "stream"
-    assert records[0].usage == {"prompt_tokens": 2, "completion_tokens": 5, "total_tokens": 7}
+    assert records[0].usage == {
+        "prompt_tokens": 2,
+        "completion_tokens": 5,
+        "total_tokens": 7,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
     assert records[0].approximate_cost == 0.125
 
 

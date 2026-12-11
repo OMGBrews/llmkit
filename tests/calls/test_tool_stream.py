@@ -51,6 +51,7 @@ from llmkit import (
     tool_llm_call_stream_sync,
 )
 from llmkit._litellm import StreamedToolTurn
+from llmkit._transport import WireUsage
 from llmkit.calls import STREAM_ABANDONED_ERROR
 from llmkit.testing import FakeToolCall, Reply, TransportRequest, install, timeout_error
 from llmkit.tools import TokenUsage, ToolChoice
@@ -139,7 +140,13 @@ async def test_log_record_carries_the_tool_lane_fields_under_its_own_schema() ->
             "function": {"name": "add", "arguments": '{"left": 2, "right": 3}'},
         }
     ]
-    assert record.usage == {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+    assert record.usage == {
+        "prompt_tokens": 3,
+        "completion_tokens": 4,
+        "total_tokens": 7,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
     assert record.approximate_cost == 0.01
 
 
@@ -577,7 +584,7 @@ async def test_transport_reads_usage_from_the_final_choiceless_frame() -> None:
 
     turn = items[-1]
     assert isinstance(turn, StreamedToolTurn)
-    assert turn.usage == (11, 22, 33)
+    assert turn.usage == WireUsage(11, 22, 33)
 
 
 @pytest.mark.parametrize(
@@ -747,4 +754,4 @@ async def test_transport_prices_the_tool_stream_end() -> None:
     turn = items[-1]
     assert isinstance(turn, StreamedToolTurn)
     assert turn.approximate_cost == 0.012
-    assert turn.usage == (10, 5, 15)
+    assert turn.usage == WireUsage(10, 5, 15)

@@ -36,6 +36,7 @@ from llmkit import (
     tool_llm_call_stream,
     tool_result_message,
 )
+from llmkit._transport import WireUsage
 from llmkit.providers import LLMProviderInterface
 from llmkit.testing import FakeToolCall, Reply, TransportRequest, install
 from llmkit.tools import TokenUsage, ToolChoice
@@ -246,7 +247,7 @@ async def test_compose_requests_a_json_schema_response_format() -> None:
     definition = ToolDefinition.from_model("weather", _WeatherArgs, "Look up weather")
     with patch(
         "llmkit._litellm.acompletion_tools",
-        return_value=('{"summary":"sunny"}', [], "stop", (3, 4, 7), 0.01, None),
+        return_value=('{"summary":"sunny"}', [], "stop", WireUsage(3, 4, 7), 0.01, None),
     ) as transport:
         _ = await tool_llm_call(
             "weather?",

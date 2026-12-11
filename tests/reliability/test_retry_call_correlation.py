@@ -37,6 +37,7 @@ from pydantic import BaseModel
 from llmkit import NO_RETRY, LLMCallRecord, ToolDefinition, capture_llm_records
 from llmkit import calls as llm_calls
 from llmkit._litellm import StreamedToolTurn
+from llmkit._transport import WireUsage
 from llmkit.retry import RetryPolicy, with_retries
 from llmkit.sync import run_sync
 from llmkit.testing import Fake, Reply, TransportRequest, install, timeout_error
@@ -182,7 +183,7 @@ async def test_tool_stream_joins_passes_when_failing_after_the_first_event() -> 
             if fail:
                 raise TimeoutError("mid-stream")
             yield StreamedToolTurn(
-                raw_calls=[], stop_reason="stop", usage=(None, None, None), approximate_cost=None
+                raw_calls=[], stop_reason="stop", usage=WireUsage(), approximate_cost=None
             )
 
         return _gen()

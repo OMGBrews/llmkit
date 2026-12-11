@@ -121,7 +121,13 @@ async def test_every_lane_raises_owned_finish_error_and_logs_evidence(
     assert record.partial_text == "partial"
     assert record.native_finish_reason == native
     assert record.output_limit is None
-    assert record.usage == {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
+    assert record.usage == {
+        "prompt_tokens": 2,
+        "completion_tokens": 3,
+        "total_tokens": 5,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
     if kind == "text_stream":
         assert seen == ["partial"]
     elif kind == "tool_stream":

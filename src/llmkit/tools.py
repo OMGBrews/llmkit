@@ -155,9 +155,18 @@ class TextDeltaEvent:
 
 @dataclass(frozen=True)
 class TokenUsage:
+    """Normalized token counts, including aggregate provider-cache activity.
+
+    Cache counts are ``None`` when absent from the normalized usage; LiteLLM
+    can synthesize zero when a provider omitted a field. Existing prompt,
+    completion and total counts retain their meanings.
+    """
+
     prompt_tokens: int | None
     completion_tokens: int | None
     total_tokens: int | None
+    cache_write_tokens: int | None = None
+    cached_read_tokens: int | None = None
 
 
 @dataclass(frozen=True)

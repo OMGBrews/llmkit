@@ -71,7 +71,13 @@ async def test_buffered_truncation_raises_with_partial_text(max_tokens: int | No
         "total_tokens": 8,
         "reasoning_tokens": None,
     }
-    assert record.usage == {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+    assert record.usage == {
+        "prompt_tokens": 3,
+        "completion_tokens": 5,
+        "total_tokens": 8,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
 
 
 async def test_buffered_truncation_with_no_text_keeps_an_empty_partial() -> None:
@@ -121,7 +127,13 @@ async def test_stream_yields_everything_then_raises(max_tokens: int | None) -> N
     assert record.error is not None and record.error.startswith("OutputLimitError: ")
     assert record.output_limit is not None
     assert record.output_limit["finish_reason"] == "length"
-    assert record.usage == {"prompt_tokens": 2, "completion_tokens": 4, "total_tokens": 6}
+    assert record.usage == {
+        "prompt_tokens": 2,
+        "completion_tokens": 4,
+        "total_tokens": 6,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
 
 
 async def test_empty_truncated_stream_raises_once_under_the_default_policy() -> None:

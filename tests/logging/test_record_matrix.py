@@ -222,8 +222,20 @@ def one(status: Literal["ok", "ERROR"], **states: State) -> tuple[Expect, ...]:
 
 
 _USAGE = TokenUsage(3, 2, 5)
-_USAGE_DUMP = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
-_EMPTY_USAGE = {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+_USAGE_DUMP = {
+    "prompt_tokens": 3,
+    "completion_tokens": 2,
+    "total_tokens": 5,
+    "cache_write_tokens": None,
+    "cached_read_tokens": None,
+}
+_EMPTY_USAGE = {
+    "prompt_tokens": None,
+    "completion_tokens": None,
+    "total_tokens": None,
+    "cache_write_tokens": None,
+    "cached_read_tokens": None,
+}
 _TOOL_CALL = {
     "id": "call_0",
     "type": "function",
@@ -317,7 +329,15 @@ def _cells() -> list[Cell]:
                     error=matches(r"StructuredOutputError: .+"),
                     response=NULL,
                     queue_wait_ms=FLOAT,
-                    usage=eq({"prompt_tokens": 6, "completion_tokens": 4, "total_tokens": 10}),
+                    usage=eq(
+                        {
+                            "prompt_tokens": 6,
+                            "completion_tokens": 4,
+                            "total_tokens": 10,
+                            "cache_write_tokens": None,
+                            "cached_read_tokens": None,
+                        }
+                    ),
                     approximate_cost=eq(0.001),
                     partial_text=eq("not json"),
                 ),

@@ -22,7 +22,6 @@ from pydantic import BaseModel, ValidationError
 
 from llmkit._diagnostics import report
 from llmkit._snapshot import snapshot_data, snapshot_prompt, snapshot_tools
-from llmkit._transport import WireUsage
 from llmkit._types import ChatMessage, ReasoningEffort, ServiceTier
 from llmkit.calls._shared import (
     compose_validation_budget,
@@ -35,6 +34,8 @@ from llmkit.calls._shared import (
     resolve_call,
     resolve_model_and_provider,
     run_with_policy,
+    token_usage_from_output_limit,
+    token_usage_from_wire,
     tool_repair_messages,
     tool_validation_budget,
     usage_log_dict,
@@ -276,14 +277,14 @@ async def tool_llm_call[T: BaseModel](
             # Only a received all-malformed round replaces repair. Transport
             # failures above retain it; all other received outcomes clear it.
             repair = []
-            usage = TokenUsage(*counts)
+            usage = token_usage_from_wire(counts)
             _litellm.raise_for_finish(
                 stop_reason,
                 native_finish_reason,
                 partial_text=text,
                 model=(provider or build_provider()).litellm_model(args.model),
                 max_tokens=args.max_tokens,
-                usage=WireUsage(*counts),
+                usage=counts,
             )
             try:
                 parsed_calls, invalid_calls = parse_tool_calls(raw_calls, definitions)
@@ -294,7 +295,7 @@ async def tool_llm_call[T: BaseModel](
                 text,
                 parsed_calls,
                 stop_reason if isinstance(stop_reason, str) else None,
-                TokenUsage(*counts),
+                token_usage_from_wire(counts),
                 invalid_calls,
                 native_finish_reason,
             )
@@ -319,7 +320,7 @@ async def tool_llm_call[T: BaseModel](
                         attempt=attempt_offset + attempt_count,
                         model=routed_model,
                         provider=provider_name,
-                        usage=WireUsage(*counts),
+                        usage=counts,
                         approximate_cost=cost,
                     )
                 try:
@@ -339,7 +340,7 @@ async def tool_llm_call[T: BaseModel](
                         attempt=attempt_offset + attempt_count,
                         model=routed_model,
                         provider=provider_name,
-                        usage=WireUsage(*counts),
+                        usage=counts,
                         approximate_cost=cost,
                     ) from exc
                 result = ToolComposeResult[T](*base, parsed=parsed)
@@ -365,10 +366,11 @@ async def tool_llm_call[T: BaseModel](
             error = error_text(exc)
             if isinstance(exc, OutputLimitError):
                 diagnostics = exc.diagnostics
+                usage = token_usage_from_output_limit(exc)
             elif isinstance(exc, FinishReasonError):
                 partial_text = exc.partial_text
                 native_finish_reason = exc.native_finish_reason
-                usage = TokenUsage(*exc.usage.counts())
+                usage = token_usage_from_wire(exc.usage)
             elif isinstance(exc, StructuredOutputError):
                 # The compose answer that failed validation.
                 partial_text = exc.raw_text
@@ -404,17 +406,7 @@ async def tool_llm_call[T: BaseModel](
                     tool_calls=[call.to_wire() for call in result.tool_calls]
                     if result is not None
                     else None,
-                    usage=usage_log_dict(
-                        result.usage
-                        if result is not None
-                        else TokenUsage(
-                            diagnostics.prompt_tokens,
-                            diagnostics.completion_tokens,
-                            diagnostics.total_tokens,
-                        )
-                        if diagnostics is not None
-                        else usage
-                    ),
+                    usage=usage_log_dict(result.usage if result is not None else usage),
                     output_limit=diagnostics.to_log_dict() if diagnostics is not None else None,
                     partial_text=diagnostics.partial_text
                     if diagnostics is not None

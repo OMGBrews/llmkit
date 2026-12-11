@@ -78,4 +78,10 @@ async def test_empty_choice_after_a_paid_repair_stops_and_keeps_both_usage_count
     # The cost field remains the last completion's cost, as on other failures.
     assert caught.value.approximate_cost == 0.002
     [record] = records
-    assert record.usage == {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16}
+    assert record.usage == {
+        "prompt_tokens": 10,
+        "completion_tokens": 6,
+        "total_tokens": 16,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }

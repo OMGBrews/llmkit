@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Provider cache token counts in usage.** `TokenUsage` and
+  `LLMCallRecord.usage` now carry `cache_write_tokens` and `cached_read_tokens`
+  through structured, buffered text/tool and streamed text/tool calls and their
+  usage-bearing failures. The YAML log retains them; `index.jsonl` remains
+  compact and omits usage. Both fields default to `None` when absent from
+  LiteLLM's normalized usage; upstream synthesized zeros remain zero. Existing
+  token totals and rate-limit accounting are unchanged. The counts are
+  aggregates, without retention-duration splits, and do not promise enough
+  information for exact billing.
+
 ### Fixed
 
 - **A child forked right after import no longer crashes or hangs with LiteLLM

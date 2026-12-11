@@ -649,6 +649,11 @@ def _stream_cost(usage: object, model: object) -> float | None:
         return None
 
 
+def _cache_count(*values: object) -> int | None:
+    """First valid normalized cache count; zero is reported, not a fallback."""
+    return next((value for value in values if type(value) is int and value >= 0), None)
+
+
 def _wire_usage(raw: object) -> WireUsage:
     """Read *raw*'s ``usage`` into :class:`WireUsage`, pure ``getattr``.
 
@@ -659,11 +664,35 @@ def _wire_usage(raw: object) -> WireUsage:
     completion = getattr(usage, "completion_tokens", None)
     total = getattr(usage, "total_tokens", None)
     reasoning = getattr(getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None)
+    details = getattr(usage, "prompt_tokens_details", None)
+    cache_write = _cache_count(
+        getattr(details, "cache_write_tokens", None),
+        getattr(details, "cache_creation_tokens", None),
+        getattr(usage, "cache_creation_input_tokens", None),
+    )
+    cached_read = _cache_count(
+        getattr(details, "cached_tokens", None),
+        getattr(usage, "cache_read_input_tokens", None),
+    )
+    # Instructor's supported versions differ in which detail fields they sum.
+    # Our immutable snapshot follows the same returned completions, independently
+    # of its mutation of the ordinary usage totals. Only our renderer sets it.
+    hidden: object = getattr(raw, "_hidden_params", None)
+    accumulated = (
+        cast("dict[str, object]", hidden).get("llmkit_cache_usage")
+        if isinstance(hidden, dict)
+        else None
+    )
+    if isinstance(accumulated, WireUsage):
+        cache_write = accumulated.cache_write_tokens
+        cached_read = accumulated.cached_read_tokens
     return WireUsage(
         prompt_tokens=prompt if isinstance(prompt, int) else None,
         completion_tokens=completion if isinstance(completion, int) else None,
         total_tokens=total if isinstance(total, int) else None,
         reasoning_tokens=reasoning if isinstance(reasoning, int) else None,
+        cache_write_tokens=cache_write,
+        cached_read_tokens=cached_read,
     )
 
 
@@ -786,7 +815,7 @@ def _wire_chunk(chunk: ModelResponseStream, *, speed_sent: bool = False) -> Wire
     )
 
 
-def _render_model_response(response: WireResponse) -> ModelResponse:
+def _render_model_response(response: WireResponse, cache_usage: WireUsage) -> ModelResponse:
     """Present a :class:`WireResponse` in the shape instructor parses.
 
     instructor's handlers for the modes the providers pin (``JSON_SCHEMA``,
@@ -835,7 +864,10 @@ def _render_model_response(response: WireResponse) -> ModelResponse:
         else ModelResponse(choices=choices)
     )
     rendered._hidden_params = (  # pyright: ignore[reportPrivateUsage]  # raw-llm — litellm's cost slot
-        {"response_cost": response.cost} if response.cost is not None else {}
+        {
+            **({"response_cost": response.cost} if response.cost is not None else {}),
+            "llmkit_cache_usage": cache_usage,
+        }
     )
     return rendered
 
@@ -847,6 +879,18 @@ class _Invocations:
     count: int = 0
     native_finish_reason: str | None = None
     tiers: ServiceTiers = field(default_factory=ServiceTiers)
+    cache_usage: WireUsage = field(default_factory=WireUsage)
+
+    def record_cache_usage(self, usage: WireUsage) -> None:
+        """Sum reported cache counts once per completion returned to Instructor."""
+
+        def add(left: int | None, right: int | None) -> int | None:
+            return None if left is None and right is None else (left or 0) + (right or 0)
+
+        self.cache_usage = WireUsage(
+            cache_write_tokens=add(self.cache_usage.cache_write_tokens, usage.cache_write_tokens),
+            cached_read_tokens=add(self.cache_usage.cached_read_tokens, usage.cached_read_tokens),
+        )
 
 
 async def _instructor_completion(
@@ -896,7 +940,8 @@ async def _instructor_completion(
         usage=response.usage,
         include_truncation=False,
     )
-    return _render_model_response(response)
+    invocations.record_cache_usage(response.usage)
+    return _render_model_response(response, invocations.cache_usage)
 
 
 def _stricten_json_schema_response_format(kwargs: dict[str, object]) -> None:
@@ -1259,6 +1304,7 @@ def _text_output_limit_error(
         model=model,
         max_tokens=max_tokens,
         completion_tokens=usage.completion_tokens,
+        usage=usage,
         diagnostics=OutputLimitDiagnostics(
             partial_text=partial_text,
             finish_reason=_LENGTH,
@@ -1459,7 +1505,7 @@ async def acompletion_structured[T: BaseModel](
     attempt: int | None = None,
     schema_repairs: int = DEFAULT_SCHEMA_REPAIRS,
     requests: list[RequestSnapshot] | None = None,
-) -> tuple[T, float | None, tuple[int | None, int | None, int | None], str, str | None]:
+) -> tuple[T, float | None, WireUsage, str, str | None]:
     """Structured completion via instructor pinned to the provider's mode.
 
     Uses ``create_with_completion`` so the parsed model *and* the raw
@@ -1505,9 +1551,8 @@ async def acompletion_structured[T: BaseModel](
     registered one), so calls in one program can go to different providers
     without changing the registration.
 
-    Returns ``(parsed, approximate_cost, usage, text)``, where ``usage`` is the
-    completion's ``(prompt_tokens, completion_tokens, total_tokens)`` from
-    :class:`~llmkit._transport.WireUsage` (each ``None`` when not reported) for
+    Returns ``(parsed, approximate_cost, usage, text, native_finish_reason)``, where ``usage`` is the
+    completion's full :class:`~llmkit._transport.WireUsage` (each ``None`` when absent from normalized usage) for
     the call log, and ``text`` is the answer text instructor validated, which
     the response cache stores. Validation is strict JSON mode.
     """
@@ -1606,6 +1651,7 @@ async def acompletion_structured[T: BaseModel](
                 max_tokens=max_tokens,
                 completion_tokens=_completion_tokens(e.last_completion),
                 diagnostics=_output_limit_diagnostics(e.last_completion),
+                usage=_wire_usage(e.last_completion),
                 native_finish_reason=invocations.native_finish_reason,
             ) from e
         except InstructorRetryException as e:
@@ -1683,7 +1729,7 @@ async def acompletion_structured[T: BaseModel](
     return (
         _as_output_schema(parsed, output_schema, text),
         response.cost,
-        response.usage.counts(),
+        response.usage,
         text,
         invocations.native_finish_reason,
     )
@@ -1691,8 +1737,8 @@ async def acompletion_structured[T: BaseModel](
 
 def paid_completion_spend(
     exc: BaseException,
-) -> tuple[tuple[int | None, int | None, int | None], float | None] | None:
-    """The ``(counts, cost)`` of a paid completion carried on instructor's wrap.
+) -> tuple[WireUsage, float | None] | None:
+    """The ``(usage, cost)`` of a paid completion carried on instructor's wrap.
 
     A schema-repair re-ask that then fails on transport or a permanent error
     escapes :func:`acompletion_structured` as instructor's
@@ -1706,9 +1752,12 @@ def paid_completion_spend(
         return None
     completion = getattr(exc, "last_completion", None)
     usage = _wire_usage(completion)
-    if usage.debit() is None:
+    if all(
+        value is None
+        for value in (*usage.counts(), usage.cache_write_tokens, usage.cached_read_tokens)
+    ):
         return None
-    return usage.counts(), _response_cost(completion)
+    return usage, _response_cost(completion)
 
 
 def _is_no_choice_error(cause: BaseException, last_completion: object) -> bool:
@@ -1838,7 +1887,7 @@ async def acompletion_text(
     call_id: str | None = None,
     attempt: int | None = None,
     requests: list[RequestSnapshot] | None = None,
-) -> tuple[str, float | None, tuple[int | None, int | None, int | None], str | None]:
+) -> tuple[str, float | None, WireUsage, str | None]:
     """Plain-text completion via LiteLLM.
 
     ``reasoning_effort`` controls provider thinking tokens, resolved against
@@ -1850,7 +1899,7 @@ async def acompletion_text(
     call runs on (``None`` builds the registered one).
 
     Returns ``(text, approximate_cost, usage, native_finish_reason)``, ``usage`` being the
-    :class:`~llmkit._transport.WireUsage` triple the call log records. The text is the first
+    :class:`~llmkit._transport.WireUsage` the call log records. The text is the first
     choice's message content coerced to a string via
     :func:`_coerce_text_content` (list content blocks joined; an empty string
     when the provider returns none).
@@ -1926,7 +1975,7 @@ async def acompletion_text(
     )
     # A response with no choice, or no content, is an empty answer.
     text = response.text if response.text is not None else ""
-    return text, response.cost, response.usage.counts(), response.native_finish_reason
+    return text, response.cost, response.usage, response.native_finish_reason
 
 
 async def acompletion_tools(
@@ -1953,7 +2002,7 @@ async def acompletion_tools(
     str | None,
     list[object],
     str | None,
-    tuple[int | None, int | None, int | None],
+    WireUsage,
     float | None,
     str | None,
 ]:
@@ -2022,7 +2071,7 @@ async def acompletion_tools(
         response.text,
         list[object](response.tool_calls),
         response.finish_reason,
-        response.usage.counts(),
+        response.usage,
         response.cost,
         response.native_finish_reason,
     )
@@ -2077,7 +2126,7 @@ class StreamedToolTurn:
 
     raw_calls: list[object]
     stop_reason: str | None
-    usage: tuple[int | None, int | None, int | None]
+    usage: WireUsage
     approximate_cost: float | None
     native_stop_reason: str | None = None
 
@@ -2092,7 +2141,7 @@ class StreamedTextEnd:
     The caller records them and never passes this item on.
     """
 
-    usage: tuple[int | None, int | None, int | None]
+    usage: WireUsage
     approximate_cost: float | None
     native_finish_reason: str | None = None
 
@@ -2325,7 +2374,7 @@ async def astream_tools(
         raw_calls=_assemble_tool_calls(fragments),
         stop_reason=stop_reason,
         native_stop_reason=native_stop_reason,
-        usage=usage.counts(),
+        usage=usage,
         approximate_cost=cost,
     )
 
@@ -2476,7 +2525,7 @@ async def astream_text(
     # The terminal item precedes a truncation's raise, so a truncated attempt
     # records the same counts its error reports.
     yield StreamedTextEnd(
-        usage=usage.counts(), approximate_cost=cost, native_finish_reason=native_stop_reason
+        usage=usage, approximate_cost=cost, native_finish_reason=native_stop_reason
     )
     # Raised only once the stream ran out on its own, so its usage is already
     # debited; the text it carries has already reached the consumer.

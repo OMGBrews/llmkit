@@ -60,11 +60,13 @@ from llmkit._types import (
     ReasoningEffort,
     ServiceTier,
     ServiceTierRequest,
+    WireUsage,
 )
 from llmkit.cache import LLMCache, LLMCacheEntry, get_llm_cache
 from llmkit.cache.read_through import CacheDecodeError, cache_key_or_none, read_through
 from llmkit.exceptions import (
     OutputLimitDiagnostics,
+    OutputLimitError,
     ResultValidationError,
     SchemaEngineError,
     ServiceTierUnsupportedError,
@@ -817,6 +819,31 @@ def rejected_arguments_text(exc: ToolArgumentError) -> str | None:
     return "\n".join(raw) if raw else None
 
 
+def token_usage_from_wire(usage: WireUsage) -> TokenUsage:
+    """Retain every public count while crossing the transport/call boundary."""
+    return TokenUsage(
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        usage.total_tokens,
+        cache_write_tokens=usage.cache_write_tokens,
+        cached_read_tokens=usage.cached_read_tokens,
+    )
+
+
+def token_usage_from_output_limit(exc: OutputLimitError) -> TokenUsage | None:
+    """Use complete transport usage, with a fallback for user-built errors."""
+    if exc.usage is not None:
+        return token_usage_from_wire(exc.usage)
+    diagnostics = exc.diagnostics
+    if diagnostics is None:
+        return None
+    return TokenUsage(
+        diagnostics.prompt_tokens,
+        diagnostics.completion_tokens,
+        diagnostics.total_tokens,
+    )
+
+
 def usage_log_dict(usage: TokenUsage | None) -> dict[str, int | None] | None:
     """The log record's ``usage`` mapping, ``None`` when no usage was received.
 
@@ -829,6 +856,8 @@ def usage_log_dict(usage: TokenUsage | None) -> dict[str, int | None] | None:
         "prompt_tokens": usage.prompt_tokens,
         "completion_tokens": usage.completion_tokens,
         "total_tokens": usage.total_tokens,
+        "cache_write_tokens": usage.cache_write_tokens,
+        "cached_read_tokens": usage.cached_read_tokens,
     }
 
 

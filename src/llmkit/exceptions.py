@@ -737,6 +737,9 @@ class OutputLimitError(LlmkitError):
             ``None`` when the error was constructed without them. Any field
             inside may itself be ``None`` when the completion did not report
             it. The partial text is never put into the message.
+        usage: Complete normalized usage, including aggregate cache counts,
+            when received from the transport. ``None`` for errors constructed
+            without usage; diagnostics retain their existing shape.
     """
 
     def __init__(
@@ -747,6 +750,7 @@ class OutputLimitError(LlmkitError):
         completion_tokens: int | None,
         diagnostics: OutputLimitDiagnostics | None = None,
         native_finish_reason: str | None = None,
+        usage: WireUsage | None = None,
     ) -> None:
         cap = "provider ceiling" if max_tokens is None else f"max_tokens={max_tokens}"
         super().__init__(
@@ -759,6 +763,7 @@ class OutputLimitError(LlmkitError):
         self.completion_tokens: int | None = completion_tokens
         self.native_finish_reason: str | None = native_finish_reason
         self.diagnostics: OutputLimitDiagnostics | None = diagnostics
+        self.usage: WireUsage | None = usage
 
 
 # llmkit's own fail-fast truncation signal — same pattern as the backpressure

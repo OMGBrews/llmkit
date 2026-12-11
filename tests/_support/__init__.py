@@ -28,14 +28,14 @@ from llmkit import (
     configure_llm_client,
     configure_llm_logging,
 )
+from llmkit._transport import WireUsage
 from llmkit.cache.registry import DEFAULT_CACHE_TIMEOUT
 from llmkit.rate_limiting import GlobalRateLimiter
 
-# The usage triple a faked ``acompletion_structured`` / ``acompletion_text``
+# The usage object a faked ``acompletion_structured`` / ``acompletion_text``
 # returns beside its cost when the test does not care about token counts:
 # nothing reported, so the log record's ``usage`` is a mapping of nulls.
-type UsageCounts = tuple[int | None, int | None, int | None]
-NO_USAGE: UsageCounts = (None, None, None)
+NO_USAGE = WireUsage()
 
 
 class OkSchema(BaseModel):

@@ -59,6 +59,7 @@ from llmkit import (
 )
 from llmkit import sync as sync_module
 from llmkit._litellm import StreamedToolTurn
+from llmkit._transport import WireUsage
 from llmkit.sync import run_sync
 from llmkit.testing import FakeToolCall, Reply, TransportRequest, install
 from tests._support import ollama_call_defaults
@@ -165,7 +166,7 @@ def test_the_tool_stream_pulls_one_item_per_next() -> None:
                 produced.append(text)
                 yield text
             produced.append("turn")
-            yield StreamedToolTurn([], "stop", (None, None, None), None)
+            yield StreamedToolTurn([], "stop", WireUsage(), None)
 
         return _gen()
 

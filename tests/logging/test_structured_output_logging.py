@@ -39,9 +39,10 @@ from llmkit import (
 from llmkit import (
     calls as llm_calls,
 )
+from llmkit._transport import WireUsage
 from llmkit.calls._shared import resolve_model_and_provider
 from llmkit.testing import Reply, TransportRequest, install
-from tests._support import NO_USAGE, UsageCounts, provider_mock
+from tests._support import NO_USAGE, provider_mock
 from tests._support import make_record as _record
 
 
@@ -100,7 +101,7 @@ def test_structured_call_forwards_provider_override_to_transport() -> None:
 
     async def _fake_transport(
         *_args: object, **kwargs: object
-    ) -> tuple[_Schema, float | None, UsageCounts, str, str | None]:
+    ) -> tuple[_Schema, float | None, WireUsage, str, str | None]:
         assert kwargs["provider"] is override
         return _Schema(ok=True), None, NO_USAGE, '{"ok": true}', None
 

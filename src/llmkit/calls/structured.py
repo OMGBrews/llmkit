@@ -30,6 +30,8 @@ from llmkit.calls._shared import (
     run_cached,
     run_on_result,
     run_with_policy,
+    token_usage_from_output_limit,
+    token_usage_from_wire,
     usage_log_dict,
 )
 from llmkit.capture import record_call_async
@@ -311,7 +313,7 @@ async def structured_llm_call[T: BaseModel](
                 schema_repairs=args.schema_repairs,
             )
             sent_temperature = _litellm.sent_temperature(args.temperature)
-            usage = TokenUsage(*counts)
+            usage = token_usage_from_wire(counts)
             if on_result is not None:
                 # A raise (ResultValidationError) rejects this result and
                 # re-rolls within the validation budget; the attempt is still
@@ -332,30 +334,23 @@ async def structured_llm_call[T: BaseModel](
                 # ``None`` for a directly constructed error: no fields logged.
                 diagnostics = exc.diagnostics
                 native_finish_reason = exc.native_finish_reason
-                if diagnostics is not None:
-                    # The truncated completion's counts also go in ``usage``,
-                    # so every attempt that reported usage logs it there.
-                    usage = TokenUsage(
-                        diagnostics.prompt_tokens,
-                        diagnostics.completion_tokens,
-                        diagnostics.total_tokens,
-                    )
+                usage = token_usage_from_output_limit(exc)
             elif isinstance(exc, FinishReasonError):
                 partial_text = exc.partial_text
                 native_finish_reason = exc.native_finish_reason
-                usage = TokenUsage(*exc.usage.counts())
+                usage = token_usage_from_wire(exc.usage)
             elif isinstance(exc, StructuredOutputError):
                 native_finish_reason = exc.native_finish_reason
                 # The rejected answer and what it cost: a failed parse was
                 # still paid for.
                 partial_text = exc.raw_text
                 if exc.usage is not None:
-                    usage = TokenUsage(*exc.usage.counts())
+                    usage = token_usage_from_wire(exc.usage)
                 cost = exc.approximate_cost
             elif (spent := _litellm.paid_completion_spend(exc)) is not None:
                 # A repair re-ask that failed on transport: the rejected
                 # answer before it was still paid for.
-                usage = TokenUsage(*spent[0])
+                usage = token_usage_from_wire(spent[0])
                 cost = spent[1]
             raise
         except BaseException as exc:

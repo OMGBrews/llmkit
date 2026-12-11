@@ -36,6 +36,8 @@ from llmkit.calls._shared import (
     prepare_call,
     requested_tier,
     resolve_model_and_provider,
+    token_usage_from_output_limit,
+    token_usage_from_wire,
 )
 from llmkit.capture import record_call_async, submit_record_call
 from llmkit.exceptions import FinishReasonError, OutputLimitDiagnostics, OutputLimitError
@@ -434,7 +436,7 @@ async def _stream_once(
                 captured = True
             if isinstance(chunk, _litellm.StreamedTextEnd):
                 # Record data, never a delta: it stays out of the transcript.
-                usage = TokenUsage(*chunk.usage)
+                usage = token_usage_from_wire(chunk.usage)
                 approximate_cost = chunk.approximate_cost
                 native_finish_reason = chunk.native_finish_reason
                 continue
@@ -458,11 +460,12 @@ async def _stream_once(
             # Unlike the buffered lane, ``response`` keeps the transcript the
             # consumer already received; ``partial_text`` repeats it.
             diagnostics = exc.diagnostics
+            usage = token_usage_from_output_limit(exc)
             native_finish_reason = exc.native_finish_reason
         elif isinstance(exc, FinishReasonError):
             partial_text = exc.partial_text
             native_finish_reason = exc.native_finish_reason
-            usage = TokenUsage(*exc.usage.counts())
+            usage = token_usage_from_wire(exc.usage)
         raise
     except BaseException as exc:
         # Any other ``BaseException`` (a ``KeyboardInterrupt`` or

@@ -122,7 +122,13 @@ async def test_truncated_call_yaml_keeps_partial_text_and_usage(log_dir: Path) -
     assert doc["attempt"] == 1
     # The truncated completion's counts are in ``usage`` too, so every attempt
     # that reported usage logs it in the same field.
-    assert doc["usage"] == {"prompt_tokens": 7, "completion_tokens": 64, "total_tokens": 71}
+    assert doc["usage"] == {
+        "prompt_tokens": 7,
+        "completion_tokens": 64,
+        "total_tokens": 71,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
 
     [line] = _index_lines(log_dir)
     entry = cast("dict[str, object]", json.loads(line))

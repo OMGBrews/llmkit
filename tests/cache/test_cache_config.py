@@ -26,8 +26,8 @@ from llmkit import (
     structured_llm_call,
     text_llm_call,
 )
+from llmkit._transport import WireUsage
 from llmkit.testing import Reply, TransportRequest, install
-from tests._support import UsageCounts
 from tests.cache.conftest import CALL_MODE, cache_provider
 
 
@@ -65,10 +65,10 @@ class _Counting:
 
     async def text(
         self, *_a: object, **_k: object
-    ) -> tuple[str, float | None, UsageCounts, str | None]:
+    ) -> tuple[str, float | None, WireUsage, str | None]:
         """The same answers through the private ``acompletion_text`` seam."""
         self.calls += 1
-        return f"answer-{self.calls}", None, (None, None, None), None
+        return f"answer-{self.calls}", None, WireUsage(), None
 
 
 # --- configure_llm_cache ---------------------------------------------------

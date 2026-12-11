@@ -197,7 +197,13 @@ async def test_truncated_compose_final_answer_fails_fast_as_an_output_limit() ->
     assert record.partial_text == '{"n": 1'
     assert record.output_limit is not None
     assert record.output_limit["finish_reason"] == "length"
-    assert record.usage == {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+    assert record.usage == {
+        "prompt_tokens": 3,
+        "completion_tokens": 5,
+        "total_tokens": 8,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
 
 
 async def test_a_truncated_turn_that_requested_tools_raises_before_parsing() -> None:
@@ -343,7 +349,9 @@ async def test_a_failed_parse_is_debited_and_recorded_with_what_it_cost(
     assert caught.value.approximate_cost == 0.001
     [record] = records
     assert record.usage == dict(
-        zip(("prompt_tokens", "completion_tokens", "total_tokens"), counts, strict=True)
+        zip(("prompt_tokens", "completion_tokens", "total_tokens"), counts, strict=True),
+        cache_write_tokens=None,
+        cached_read_tokens=None,
     )
     assert record.approximate_cost == 0.001
 
@@ -376,7 +384,13 @@ async def test_empty_choices_stop_a_repair_without_losing_prior_usage() -> None:
     assert caught.value.usage.counts() == (7, 4, 11)
     assert caught.value.approximate_cost == 0.002
     [record] = records
-    assert record.usage == {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11}
+    assert record.usage == {
+        "prompt_tokens": 7,
+        "completion_tokens": 4,
+        "total_tokens": 11,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
     assert record.approximate_cost == 0.002
 
 
@@ -413,7 +427,13 @@ async def test_a_paid_parse_failure_is_accounted_when_the_repair_fails_on_transp
     assert debits == [5]
     [record] = records
     assert record.error is not None and record.error.startswith("APIConnectionError")
-    assert record.usage == {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    assert record.usage == {
+        "prompt_tokens": 3,
+        "completion_tokens": 2,
+        "total_tokens": 5,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
     assert record.approximate_cost == 0.001
 
 
@@ -439,5 +459,11 @@ async def test_a_compose_failure_carries_what_the_turn_cost(reply: str | None) -
     assert caught.value.usage.counts() == (3, 2, 5)
     assert caught.value.approximate_cost == 0.001
     [record] = records
-    assert record.usage == {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    assert record.usage == {
+        "prompt_tokens": 3,
+        "completion_tokens": 2,
+        "total_tokens": 5,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
     assert record.approximate_cost == 0.001

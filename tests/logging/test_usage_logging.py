@@ -27,7 +27,13 @@ from llmkit import calls as llm_calls
 from llmkit.logging import INDEX_FILENAME, flush_llm_logs, get_logging_health
 from tests._support import OkSchema
 
-_NO_COUNTS = {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+_NO_COUNTS = {
+    "prompt_tokens": None,
+    "completion_tokens": None,
+    "total_tokens": None,
+    "cache_write_tokens": None,
+    "cached_read_tokens": None,
+}
 
 
 def _response(content: str, *, usage: Usage | None) -> ModelResponse:
@@ -97,7 +103,13 @@ async def test_structured_call_logs_provider_usage(log_dir: Path) -> None:
         )
 
     doc = _read_log(log_dir)
-    assert doc["usage"] == {"prompt_tokens": 11, "completion_tokens": 5, "total_tokens": 16}
+    assert doc["usage"] == {
+        "prompt_tokens": 11,
+        "completion_tokens": 5,
+        "total_tokens": 16,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
     assert doc["output_limit"] is None
     assert "usage" not in _index_entry(log_dir)
 
@@ -108,7 +120,13 @@ async def test_text_call_logs_provider_usage(log_dir: Path) -> None:
         _ = await llm_calls.text_llm_call("hi", feature="usage", provider=_fake_provider())
 
     doc = _read_log(log_dir)
-    assert doc["usage"] == {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}
+    assert doc["usage"] == {
+        "prompt_tokens": 9,
+        "completion_tokens": 2,
+        "total_tokens": 11,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
     assert "usage" not in _index_entry(log_dir)
 
 
@@ -177,4 +195,10 @@ async def test_result_rejected_by_on_result_keeps_its_usage(log_dir: Path, lane:
 
     doc = _read_log(log_dir)
     assert str(doc["error"]).startswith("ResultValidationError")
-    assert doc["usage"] == {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7}
+    assert doc["usage"] == {
+        "prompt_tokens": 4,
+        "completion_tokens": 3,
+        "total_tokens": 7,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }

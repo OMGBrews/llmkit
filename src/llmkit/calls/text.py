@@ -24,6 +24,8 @@ from llmkit.calls._shared import (
     run_cached,
     run_on_result,
     run_with_policy,
+    token_usage_from_output_limit,
+    token_usage_from_wire,
 )
 from llmkit.capture import record_call_async
 from llmkit.exceptions import FinishReasonError, OutputLimitDiagnostics, OutputLimitError
@@ -204,7 +206,7 @@ async def text_llm_call(
                 attempt=attempt,
             )
             sent_temperature = _litellm.sent_temperature(args.temperature)
-            usage = TokenUsage(*counts)
+            usage = token_usage_from_wire(counts)
             if on_result is not None:
                 # A raise (ResultValidationError) rejects this text and re-rolls
                 # within the validation budget; the attempt is still logged below.
@@ -219,11 +221,12 @@ async def text_llm_call(
                 # ``response`` stays None: the cut-off text is not an answer,
                 # and is logged as ``partial_text`` instead.
                 diagnostics = exc.diagnostics
+                usage = token_usage_from_output_limit(exc)
                 native_finish_reason = exc.native_finish_reason
             elif isinstance(exc, FinishReasonError):
                 partial_text = exc.partial_text
                 native_finish_reason = exc.native_finish_reason
-                usage = TokenUsage(*exc.usage.counts())
+                usage = token_usage_from_wire(exc.usage)
             raise
         except BaseException as exc:
             # A cancellation (a host's ``asyncio.timeout`` around the call, a

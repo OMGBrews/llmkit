@@ -159,9 +159,13 @@ class LLMCallRecord:
     :meth:`~llmkit.ToolDefinition.to_litellm` produces) and ``tool_calls`` is
     the calls the model requested (:meth:`~llmkit.ToolCall.to_wire` shape).
 
-    ``usage`` carries provider-reported token counts on successful, truncated,
-    filtered and native-failed completions, and on answers that failed
-    validation. Transport failures may log ``None``.
+    ``usage`` carries token counts as delivered by LiteLLM on successful,
+    truncated, filtered and native-failed completions, and on answers that
+    failed validation. Alongside prompt, completion and total counts,
+    ``cache_write_tokens`` and ``cached_read_tokens`` report aggregate provider
+    prompt-cache activity. Each is ``None`` when absent from normalized usage;
+    upstream synthesized zeros remain zero. These are not retention-duration
+    breakdowns or a complete billing record. Transport failures may log ``None``.
     A cache hit spent no tokens and logs ``None``. Both stream lanes ask for
     usage and retain the counts on every stream that runs out.
 

@@ -343,6 +343,8 @@ def _reply_usage(reply: Reply) -> WireUsage:
         prompt_tokens=reply.usage.prompt_tokens,
         completion_tokens=reply.usage.completion_tokens,
         total_tokens=reply.usage.total_tokens,
+        cache_write_tokens=reply.usage.cache_write_tokens,
+        cached_read_tokens=reply.usage.cached_read_tokens,
     )
 
 

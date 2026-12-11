@@ -35,7 +35,6 @@ from contextlib import aclosing
 from datetime import UTC, datetime
 
 from llmkit._snapshot import snapshot_data, snapshot_prompt, snapshot_tools
-from llmkit._transport import WireUsage
 from llmkit._types import ChatMessage, ReasoningEffort, ServiceTier, ServiceTierRequest
 from llmkit.calls._shared import (
     error_text,
@@ -43,6 +42,8 @@ from llmkit.calls._shared import (
     rejected_arguments_text,
     resolve_call,
     resolve_model_and_provider,
+    token_usage_from_output_limit,
+    token_usage_from_wire,
     tool_repair_messages,
     tool_validation_budget,
     usage_log_dict,
@@ -418,14 +419,14 @@ async def _stream_tools_once(
                 on_repair([])
                 cost = item.approximate_cost
                 native_finish_reason = item.native_stop_reason
-                usage = TokenUsage(*item.usage)
+                usage = token_usage_from_wire(item.usage)
                 _litellm.raise_for_finish(
                     item.stop_reason,
                     native_finish_reason,
                     partial_text="".join(accumulated) or None,
                     model=(provider or build_provider()).litellm_model(model),
                     max_tokens=max_tokens,
-                    usage=WireUsage(*item.usage),
+                    usage=item.usage,
                 )
                 try:
                     parsed_calls, invalid_calls = parse_tool_calls(item.raw_calls, definitions)
@@ -437,7 +438,7 @@ async def _stream_tools_once(
                     "".join(accumulated) or None,
                     parsed_calls,
                     item.stop_reason,
-                    TokenUsage(*item.usage),
+                    token_usage_from_wire(item.usage),
                     invalid_calls,
                     native_finish_reason,
                 )
@@ -462,10 +463,11 @@ async def _stream_tools_once(
         error = error_text(exc)
         if isinstance(exc, OutputLimitError):
             diagnostics = exc.diagnostics
+            usage = token_usage_from_output_limit(exc)
         elif isinstance(exc, FinishReasonError):
             partial_text = exc.partial_text
             native_finish_reason = exc.native_finish_reason
-            usage = TokenUsage(*exc.usage.counts())
+            usage = token_usage_from_wire(exc.usage)
         elif isinstance(exc, ToolArgumentError):
             partial_text = rejected_arguments_text(exc)
         raise

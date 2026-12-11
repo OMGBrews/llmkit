@@ -23,6 +23,7 @@ import pytest
 
 from llmkit import NO_RETRY, OutputLimitError, capture_llm_records, text_llm_call_stream
 from llmkit._litellm import StreamedTextEnd
+from llmkit._transport import WireUsage
 
 
 @final
@@ -133,7 +134,11 @@ async def test_transport_requests_usage_on_the_stream(debits: list[int | None]) 
 
     assert request["stream"] is True
     assert request["stream_options"] == {"include_usage": True}
-    assert items == ["he", "llo", StreamedTextEnd(usage=(11, 22, 33), approximate_cost=0.004)]
+    assert items == [
+        "he",
+        "llo",
+        StreamedTextEnd(usage=WireUsage(11, 22, 33), approximate_cost=0.004),
+    ]
     assert debits == [33]
 
 
@@ -144,7 +149,7 @@ async def test_transport_falls_back_to_the_wrappers_usage(debits: list[int | Non
     )
     items, _request = await _drive(stream)
 
-    assert items == ["hi", StreamedTextEnd(usage=(5, 6, 11), approximate_cost=None)]
+    assert items == ["hi", StreamedTextEnd(usage=WireUsage(5, 6, 11), approximate_cost=None)]
     assert debits == [11]
 
 
@@ -162,7 +167,7 @@ async def test_the_wrappers_placeholder_cost_is_not_recorded(debits: list[int | 
     items, _request = await _drive(stream)
 
     # Usage on a frame wins over the wrapper's; the placeholder cost is dropped.
-    assert items[-1] == StreamedTextEnd(usage=(1, 2, 3), approximate_cost=None)
+    assert items[-1] == StreamedTextEnd(usage=WireUsage(1, 2, 3), approximate_cost=None)
     assert debits == [3]
 
 
@@ -172,7 +177,10 @@ async def test_transport_reports_nulls_when_the_provider_reports_nothing(
     stream = _FakeStream([_FakeChunk(content="hi", finish_reason="stop")])
     items, _request = await _drive(stream)
 
-    assert items == ["hi", StreamedTextEnd(usage=(None, None, None), approximate_cost=None)]
+    assert items == [
+        "hi",
+        StreamedTextEnd(usage=WireUsage(None, None, None), approximate_cost=None),
+    ]
     assert debits == [None]
 
 
@@ -201,7 +209,7 @@ async def test_a_truncated_stream_yields_its_counts_before_raising(
         ):
             items.append(item)
 
-    assert items == ["partial", StreamedTextEnd(usage=(4, 8, 12), approximate_cost=None)]
+    assert items == ["partial", StreamedTextEnd(usage=WireUsage(4, 8, 12), approximate_cost=None)]
     diagnostics = caught.value.diagnostics
     assert diagnostics is not None
     assert diagnostics.completion_tokens == 8
@@ -235,7 +243,13 @@ async def test_the_record_carries_the_streams_usage_and_cost(debits: list[int | 
 
     assert chunks == ["he", "llo"]
     assert len(records) == 1
-    assert records[0].usage == {"prompt_tokens": 11, "completion_tokens": 22, "total_tokens": 33}
+    assert records[0].usage == {
+        "prompt_tokens": 11,
+        "completion_tokens": 22,
+        "total_tokens": 33,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
     assert records[0].approximate_cost == 0.004
     assert cast("object", records[0].response) == "hello"
     assert debits == [33]
@@ -258,7 +272,9 @@ async def test_stream_prices_provider_counts(on_frame: bool, debits: list[int | 
     )
     with patch("llmkit._litellm.litellm.completion_cost", return_value=0.012) as price:
         items, _ = await _drive(stream)
-    assert items[-1] == StreamedTextEnd(usage=(100, 50, 150), approximate_cost=0.012)
+    assert items[-1] == StreamedTextEnd(
+        usage=WireUsage(100, 50, 150, cached_read_tokens=40), approximate_cost=0.012
+    )
     assert price.call_args.kwargs["model"] == "openai/fake"
     response = cast("object", price.call_args.kwargs["completion_response"])
     raw_usage = cast("object", getattr(response, "usage"))
@@ -273,7 +289,7 @@ async def test_usage_reported_cost_wins(debits: list[int | None]) -> None:
     usage = Usage(prompt_tokens=1, completion_tokens=2, total_tokens=3, cost=0.034)
     with patch("llmkit._litellm.litellm.completion_cost") as price:
         items, _ = await _drive(_FakeStream([_FakeChunk(content="hi", usage=usage)]))
-    assert items[-1] == StreamedTextEnd(usage=(1, 2, 3), approximate_cost=0.034)
+    assert items[-1] == StreamedTextEnd(usage=WireUsage(1, 2, 3), approximate_cost=0.034)
     price.assert_not_called()
     assert debits == [3]
 
@@ -334,7 +350,7 @@ async def test_unmapped_model_has_no_cost(debits: list[int | None]) -> None:
     from litellm.types.utils import Usage
 
     items, _ = await _drive(_FakeStream([_FakeChunk(content="hi", usage=Usage(prompt_tokens=1))]))
-    assert items[-1] == StreamedTextEnd(usage=(1, 0, 0), approximate_cost=None)
+    assert items[-1] == StreamedTextEnd(usage=WireUsage(1, 0, 0), approximate_cost=None)
     assert debits == [0]
 
 
@@ -342,7 +358,10 @@ async def test_frames_may_omit_usage(debits: list[int | None]) -> None:
     frame = _FakeChunk(content="hi")
     del frame.usage
     items, _ = await _drive(_FakeStream([frame]))
-    assert items == ["hi", StreamedTextEnd(usage=(None, None, None), approximate_cost=None)]
+    assert items == [
+        "hi",
+        StreamedTextEnd(usage=WireUsage(None, None, None), approximate_cost=None),
+    ]
     assert debits == [None]
 
 

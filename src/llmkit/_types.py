@@ -194,15 +194,21 @@ class ServiceTierRequest:
 
 @dataclass(frozen=True)
 class WireUsage:
-    """Token counts as the provider reported them; each ``None`` when absent."""
+    """Token counts delivered by the transport; each ``None`` when absent.
+
+    LiteLLM may synthesize zero cache counts while normalizing a response.
+    These fields preserve that normalized value, not raw-provider absence.
+    """
 
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
     reasoning_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    cached_read_tokens: int | None = None
 
     def counts(self) -> tuple[int | None, int | None, int | None]:
-        """The ``(prompt, completion, total)`` triple the call log records."""
+        """The basic ``(prompt, completion, total)`` triple, without detail counts."""
         return self.prompt_tokens, self.completion_tokens, self.total_tokens
 
     def debit(self) -> int | None:
