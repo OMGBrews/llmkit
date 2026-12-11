@@ -331,3 +331,25 @@ def test_text_a_literal_block_cannot_hold_still_round_trips(tmp_path: Path, text
     assert path is not None
     (record,) = read_disk(tmp_path)
     assert record.body["response"] == text
+
+
+@pytest.mark.parametrize("error", [ValueError("boom"), 42])
+def test_a_record_whose_error_is_not_a_string_is_still_written(
+    tmp_path: Path, error: object
+) -> None:
+    """A hand-built or transformed record may break the ``str | None`` type;
+    the sink still writes it, as it did before ``error_type`` existed."""
+    record = make_record()
+    object.__setattr__(record, "error", error)
+    outcome = LocalYamlLogSink(tmp_path).write_with_outcome(record)
+    assert outcome.path is not None and outcome.path.is_file()
+
+
+@pytest.mark.parametrize(
+    "text", ["He said\x85 ok\nnext", "\n\n\x85  a", "a\u2028b\nc", "a\u2029\nb", "a\rb\nc"]
+)
+def test_text_with_other_yaml_line_breaks_round_trips(tmp_path: Path, text: str) -> None:
+    path = LocalYamlLogSink(tmp_path).write_returning_path(make_record(response=text))
+    assert path is not None
+    (record,) = read_disk(tmp_path)
+    assert record.body["response"] == text

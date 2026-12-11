@@ -88,9 +88,8 @@ _GUIDE_TEXT = """\
 <!-- llmkit log guide; format_version: {format_version} -->
 # LLM call logs written by llmkit
 
-This folder holds llmkit's records of LLM calls. This guide describes record format
-version {format_version}; when several llmkit versions share the folder, trust each record's
-own `format_version` key.
+llmkit's records of LLM calls. This guide describes record format version {format_version};
+when several llmkit versions share the folder, trust each record's `format_version`.
 
 - **One `.yaml` file is one attempt, not one call.** The attempts of one call share
   `call_id` and are numbered by `attempt`. A call failed when its highest attempt is an
@@ -99,7 +98,8 @@ own `format_version` key.
   `# ok|ERROR | feature/label | model | schema | <ms>ms | $<cost>`. `$?` means no cost
   estimate (a failed attempt, an unpriced model, or a stream without usage).
 - **Header line 2** is the start time, then `call=<first 8 of call_id> attempt=<n>`,
-  `repairs=<n>` when an answer was rejected and re-asked inside this same attempt, and
+  `repairs=<n>` when it re-asked the model about a rejected answer (a tool turn re-asks on
+  the attempt after the `ERROR` one that holds the rejected arguments), and
   `cache=hit` when the response cache answered (`source_call_id` names the call whose
   answer it reused).
 - **The body** lists metadata first and the large values last: `error`,
@@ -204,23 +204,30 @@ def _repair_count(requests: object) -> int:
     return count
 
 
-def _error_type(error: str | None) -> str | None:
+def _error_type(error: object) -> str | None:
     """The exception class name an ``error`` string starts with, or ``None``.
 
     llmkit writes ``error`` as ``"<ExceptionType>: <message>"``, or the bare
     type name when the exception has no message. A string of another shape (a
     record built by hand, a ``transform`` that rewrote it) yields ``None``
-    rather than a guess.
+    rather than a guess, and so does a value that is not a string at all, so a
+    malformed record is still written.
     """
-    if not error:
+    if not isinstance(error, str) or not error:
         return None
     head = error.split(":", 1)[0]
     return head if _ERROR_TYPE.fullmatch(head) else None
 
 
-def _index_error(error: str | None) -> str | None:
-    """``error`` as the index line carries it: whole, or cut and marked."""
-    if error is None or len(error) <= INDEX_ERROR_MAX_CHARS:
+def _index_error(error: object) -> str | None:
+    """``error`` as the index line carries it: whole, or cut and marked.
+
+    A value that is not a string (a contract-breaking record) passes through
+    unchanged, as it did before the bound existed.
+    """
+    if not isinstance(error, str):
+        return cast("str | None", error)
+    if len(error) <= INDEX_ERROR_MAX_CHARS:
         return error
     return error[:INDEX_ERROR_MAX_CHARS] + INDEX_ERROR_TRUNCATED
 
@@ -375,7 +382,8 @@ class LocalYamlLogSink:
     short line per call (file, timestamp, feature, label, model, provider,
     schema, run_id, call_id, attempt, whether the response cache answered it,
     duration, queue wait, time to first chunk, cost, error, the requested and
-    served service tier, the repair count and the two format stamps) so
+    served service tier, the repair count, the error type, the token counts,
+    the process id, the transport and the two format stamps) so
     cross-call questions — "which calls errored / were slowest / most
     expensive / served from cache / the last call for feature X" —
     are a single small scan instead of globbing and parsing every YAML. The

@@ -59,9 +59,15 @@ def _represent_fallback(dumper: yaml.SafeDumper, data: object) -> yaml.Node:
     return dumper.represent_str(text)
 
 
+# Characters YAML also reads as line breaks. Inside a literal block they would
+# come back as breaks, with the block's indent added, so a string holding one
+# keeps SafeDumper's quoted form.
+_OTHER_BREAKS = frozenset("\x85\u2028\u2029\r")
+
+
 def _represent_str(dumper: yaml.SafeDumper, data: str) -> yaml.Node:
     """A multi-line string as a literal block; anything else as SafeDumper does."""
-    if "\n" in data:
+    if "\n" in data and not _OTHER_BREAKS.intersection(data):
         return dumper.represent_scalar("tag:yaml.org,2002:str", data, style="|")  # pyright: ignore[reportUnknownMemberType]  # yaml stubs leave represent_scalar's value untyped
     return dumper.represent_str(data)
 
