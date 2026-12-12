@@ -451,7 +451,7 @@ def test_a_sync_stream_takes_a_deadline_per_step() -> None:
     assert received == ["a", "b", "c"]
 
 
-async def test_a_consumer_cancel_still_records_abandonment() -> None:
+async def test_a_consumer_close_still_records_abandonment() -> None:
     """The deadline changes nothing about a stream its own consumer gives up on."""
     with install(lambda _r: Reply(chunks=["a", "b"])), capture_llm_records() as records:
         stream = calls.text_llm_call_stream("hi", feature="deadline", timeout=5.0)

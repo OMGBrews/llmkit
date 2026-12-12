@@ -79,11 +79,14 @@ class LLMCallRecord:
     (which breaks under concurrent same-feature fan-out). That holds whether
     llmkit retries the call itself or an outer
     :func:`~llmkit.retry.with_retries` re-runs it: each pass of that loop
-    rejoins the logical call, so ``attempt`` keeps rising. ``queue_wait_ms``
-    is the time this attempt spent queued behind llmkit's own rate limiter
-    — ``duration_ms`` includes it, so provider latency is approximately
-    ``duration_ms - queue_wait_ms``. All four default ``None`` for
-    directly-constructed records.
+    rejoins the logical call, so ``attempt`` keeps rising.
+
+    ``queue_wait_ms`` measures this attempt's own wait for llmkit's rate
+    limiter, even if the consumer makes other calls between chunks.
+    ``duration_ms`` includes that wait and time between pulls. A completed
+    tool stream stops its clock when the final result is assembled, before
+    the consumer runs tools. Text streams and incomplete tool turns measure
+    through exhaustion, close or failure.
 
     ``first_chunk_ms`` is, for a streamed attempt, the time from the
     attempt's start to the first wire frame of any kind the provider sent (a
@@ -102,7 +105,8 @@ class LLMCallRecord:
     ``0.0``, ``usage`` and ``queue_wait_ms`` are ``None`` (no tokens spent, no
     rate-limiter slot taken — a ``None`` ``queue_wait_ms`` otherwise means an
     attempt failed before acquiring one), and ``duration_ms`` is the lookup
-    plus any wait on an identical request in flight. A hit has its own
+    plus any wait on an identical request in flight. A streamed hit also
+    counts the time spent handling the replayed chunk. A hit has its own
     ``call_id``; ``source_call_id`` names the paid call whose stored answer it
     read (``None`` on every record that is not a hit). The YAML body carries
     both; ``index.jsonl`` carries ``cache_hit`` only. A stored answer the
@@ -131,8 +135,9 @@ class LLMCallRecord:
     active :func:`~llmkit.run_scope.run_scope`, then a process-wide
     :func:`~llmkit.run_scope.set_run_id`, then ``LLMKIT_RUN_ID``.
 
-    A ``None`` ``run_id`` is the pre-``run_id`` shape of every record, YAML
-    body and index line.
+    Buffered calls resolve this value at record construction. A stream
+    retains the value resolved at the start of each attempt or replay,
+    including ``None``, even if the scope or defaults change before close.
 
     ``response`` contains plain JSON data for structured output, including
     schema-backed roots with nested dictionaries, lists, and explicit nulls;
@@ -144,14 +149,16 @@ class LLMCallRecord:
     caller-supplied telemetry pair that scopes the log filename and the
     ``index.jsonl`` grouping), ``error`` (``"<ExceptionType>: <message>"`` for a
     failed attempt, or the bare type name where the exception carries no
-    message; ``None`` for a clean one — a streamed call abandoned by its
-    consumer records :data:`~llmkit.STREAM_ABANDONED_ERROR` here rather than
-    ``None``; a buffered attempt — structured, text or tool — cancelled
-    mid-flight records ``"CancelledError"`` rather than reading as a success
-    that returned nothing, and an attempt cut off by its ``timeout`` records
-    ``"TimeoutError: no provider response within <n>s"``), and
+    message, ``None`` for a clean one), and
     ``max_tokens`` / ``reasoning_effort`` (the request-shaping knobs as resolved
     for this call, ``None`` when not sent).
+
+    Cancellation reaching an attempt or replay records ``"CancelledError"``
+    with any message. A consumer closing an incomplete stream between items
+    records :data:`~llmkit.STREAM_ABANDONED_ERROR`, even if cancellation
+    prompted the close. Closing after the final tool result is a clean
+    completion. The provider ``timeout`` records
+    ``"TimeoutError: no provider response within <n>s"``.
 
     Two fields carry the **tool lane** and are ``None`` on every other
     surface: ``tools`` is the tool list as offered to the provider (each entry

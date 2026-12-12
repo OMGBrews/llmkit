@@ -34,8 +34,9 @@ from llmkit.exceptions import FinishReasonError, OutputLimitDiagnostics, OutputL
 from llmkit.logging.record import RequestSnapshot
 from llmkit.options import UNSET, LLMCallOptions, Unset
 from llmkit.providers import LLMProviderInterface, Provider
-from llmkit.rate_limiting import begin_queue_wait
+from llmkit.rate_limiting import begin_queue_wait, current_queue_wait_ms
 from llmkit.retry import RetryPolicy
+from llmkit.run_scope import get_run_id
 from llmkit.sync import run_sync
 from llmkit.tools import TokenUsage
 
@@ -252,6 +253,8 @@ async def text_llm_call(
         finally:
             _ = await record_call_async(
                 build_text_record(
+                    queue_wait_ms=current_queue_wait_ms(),
+                    run_id=get_run_id(),
                     started_at=started_at,
                     feature=feature,
                     label=label,
@@ -300,6 +303,8 @@ async def text_llm_call(
         attempt_count += 1
         _ = await record_call_async(
             build_text_record(
+                queue_wait_ms=None,
+                run_id=get_run_id(),
                 started_at=started_at,
                 feature=feature,
                 label=label,

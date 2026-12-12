@@ -2,8 +2,8 @@
 
 ``astream_text`` holds one per-provider concurrency slot for the whole lifetime
 of a stream (``async with GlobalRateLimiter.acquire_async(...)``), released in
-``acquire_async``'s ``finally``. Both ways a stream can be abandoned — a consumer
-that **breaks out** and one whose **task is cancelled** — must free that slot.
+``acquire_async``'s ``finally``. A consumer
+that **breaks out** and one whose **task is cancelled** must free that slot.
 
 ``astream_tools`` adds a third case with the opposite shape: the stream has
 *not* been abandoned, but the consumer is parked on the terminal
@@ -41,7 +41,6 @@ from pydantic import BaseModel
 
 from llmkit import ToolCallResult, ToolDefinition, flush_llm_logs_async
 from llmkit import calls as llm_calls
-from llmkit.calls import STREAM_ABANDONED_ERROR
 from llmkit.rate_limiting import GlobalRateLimiter, RateLimitPolicy, configure_rate_limit
 from tests._support import capturing_sink, quiet_logging
 
@@ -131,7 +130,7 @@ async def test_abandoned_stream_releases_rate_limit_slot() -> None:
 
 async def test_cancelled_stream_consumer_releases_rate_limit_slot() -> None:
     """A cancelled stream *consumer* releases the slot and records the
-    abandonment via the ``CancelledError`` arm of ``_stream_once``."""
+    cancellation via the ``CancelledError`` arm of ``_stream_once``."""
     configure_rate_limit(policy=RateLimitPolicy(max_concurrent=1))
     provider = _stream_provider()
     park = asyncio.Event()
@@ -165,7 +164,7 @@ async def test_cancelled_stream_consumer_releases_rate_limit_slot() -> None:
         # before the sink is restored and the assertion reads the list.
         assert await flush_llm_logs_async(timeout=2)
 
-    assert any(record.error == STREAM_ABANDONED_ERROR for record in captured)
+    assert any(record.error == "CancelledError" for record in captured)
 
 
 class _AdditionArgs(BaseModel):

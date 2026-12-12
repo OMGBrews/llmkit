@@ -586,7 +586,7 @@ def _cells() -> list[Cell]:
                 "cancellation",
                 one(
                     "ERROR",
-                    error=eq(STREAM_ABANDONED_ERROR if family in STREAMS else "CancelledError"),
+                    error=eq("CancelledError"),
                     response=eq(no_answer(family)),
                     usage=NULL,
                     finish_reason=NULL,

@@ -10,9 +10,8 @@ the calls of one run. These pin the field that can:
   directions (a ContextVar crosses the sync bridge but not a
   :class:`threading.Thread`; a process global does the reverse), so both
   behaviours are pinned here rather than left to the docstring.
-* **Propagation** — the stamp reaches every record the call layer builds:
-  structured and text surfaces, the ``run_sync`` bridge, and *every* attempt of
-  a retried call, not just the first.
+* **Propagation** — the stamp reaches every record the call layer builds.
+  Each stream attempt and cache replay keeps its starting run through close.
 * **Rendering** — the same ``run_id`` lands in the per-call YAML and in
   ``index.jsonl``, so index → YAML cross-referencing needs no new join key; and
   with no scope set both carry an explicit ``null``, leaving every pre-existing
@@ -33,9 +32,12 @@ import pytest
 import yaml
 
 from llmkit import (
+    InMemoryLLMCache,
     LocalYamlLogSink,
     RetryPolicy,
+    ToolDefinition,
     capture_llm_records,
+    configure_llm_cache,
     configure_llm_logging,
     get_run_id,
     run_scope,
@@ -50,6 +52,7 @@ from tests._support import OkSchema
 from tests._support import make_record as _record
 
 _NO_BACKOFF = RetryPolicy(max_attempts=3, backoff_base_seconds=0.0)
+_TOOLS = [ToolDefinition("lookup", "Look a thing up.", {"type": "object"})]
 
 # The index keys as of 0.8.0, before ``run_id`` existed — the shape every
 # current consumer parses. Pinned so a future edit that reorders or drops one
@@ -239,6 +242,68 @@ async def test_text_call_stamps_the_active_run_id() -> None:
         _ = await llm_calls.text_llm_call("hi", feature="test")
 
     assert [r.run_id for r in records] == ["eval-sweep"]
+
+
+@pytest.mark.parametrize("tools", [False, True])
+async def test_stream_resolves_the_run_before_each_transport_attempt(tools: bool) -> None:
+    """Even a null id is final, and a retry takes a fresh snapshot."""
+
+    def _flaky(request: TransportRequest) -> Reply:
+        if request.attempt == 1:
+            set_run_id("retry")
+            raise TimeoutError("transient")
+        set_run_id("during-retry")
+        return Reply(chunks=["hello"])
+
+    with install(_flaky), capture_llm_records() as records:
+        stream = (
+            llm_calls.tool_llm_call_stream("hi", _TOOLS, feature="test", retry=_NO_BACKOFF)
+            if tools
+            else llm_calls.text_llm_call_stream("hi", feature="test", retry=_NO_BACKOFF)
+        )
+        _ = [item async for item in stream]
+
+    assert [(r.attempt, r.run_id) for r in records] == [(1, None), (2, "retry")]
+
+
+@pytest.mark.parametrize("lane", ["text", "tool", "replay"])
+@pytest.mark.parametrize("initial", [None, "original"])
+async def test_stream_close_keeps_the_starting_run(lane: str, initial: str | None) -> None:
+    with install(lambda _request: Reply(content="hello", chunks=["hello"])):
+        if lane == "replay":
+            configure_llm_cache(InMemoryLLMCache())
+            _ = await llm_calls.text_llm_call("hi", feature="test")
+        with capture_llm_records() as records:
+            stream = (
+                llm_calls.tool_llm_call_stream("hi", _TOOLS, feature="test")
+                if lane == "tool"
+                else llm_calls.text_llm_call_stream("hi", feature="test")
+            )
+            set_run_id(initial)
+            _ = await anext(stream)
+            with run_scope("closing"):
+                await stream.aclose()
+
+    assert [(r.cache_hit, r.run_id) for r in records] == [(lane == "replay", initial)]
+
+
+@pytest.mark.parametrize("tools", [False, True])
+def test_sync_stream_uses_creation_context_and_first_pull_default(
+    tools: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with install(lambda _request: Reply(chunks=["hello"])), capture_llm_records() as records:
+        stream = (
+            llm_calls.tool_llm_call_stream_sync("hi", _TOOLS, feature="test")
+            if tools
+            else llm_calls.text_llm_call_stream_sync("hi", feature="test")
+        )
+        with run_scope("iteration"):
+            monkeypatch.setenv(RUN_ID_ENV_VAR, "first-pull")
+            _ = next(stream)
+            monkeypatch.setenv(RUN_ID_ENV_VAR, "last-pull")
+            _ = list(stream)
+
+    assert [r.run_id for r in records] == ["first-pull"]
 
 
 def test_sequential_process_scopes_never_cross_tag() -> None:

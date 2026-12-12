@@ -408,7 +408,7 @@ def _parking_stream(parked: threading.Event) -> AbstractContextManager[object]:
 def test_shutdown_cancels_a_sync_stream_blocked_in_next() -> None:
     """A sync stream parked in ``next()`` gets ``CancelledError``, as an in-flight call does.
 
-    The cancelled step runs the stream's abandonment path inside the consumer's
+    The cancelled step runs the stream's cancellation path inside the consumer's
     context, so the record is captured. Closing the iterator afterwards is
     silent and does not restart the loop.
     """
@@ -436,7 +436,7 @@ def test_shutdown_cancels_a_sync_stream_blocked_in_next() -> None:
     assert isinstance(observed[0], asyncio.CancelledError), (
         f"expected CancelledError, got {type(observed[0]).__name__}: {observed[0]}"
     )
-    assert [record.error for record in records] == [STREAM_ABANDONED_ERROR]
+    assert [record.error for record in records] == ["CancelledError"]
     assert sync._loop is None, "closing after shutdown restarted the loop"
 
 

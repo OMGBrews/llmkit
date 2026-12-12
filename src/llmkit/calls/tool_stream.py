@@ -14,12 +14,12 @@ than on position.
 
 Two invariants this module owns, both easy to get subtly wrong:
 
-* **The record is honest about how the stream ended.** Abandonment before the
+* **The record is honest about how the stream ended.** Closing before the
   turn is assembled logs :data:`~llmkit.calls.STREAM_ABANDONED_ERROR`, exactly
-  as the text stream does. But a consumer that takes the result and stops has
-  *completed* the call, and the naive pattern would log that idiomatic ending
-  as an abandonment — an error beside populated ``tool_calls``. A latch set
-  before the terminal yield separates the two.
+  as the text stream does. Cancellation during a pull records ``CancelledError``.
+  The attempt keeps its starting run and captures its queue wait before the
+  first yield. The completion timestamp stops ``duration_ms`` at assembly and
+  marks the turn successful even if the consumer stops at the result.
 * **The rate-limit slot is released before the terminal yield** (in
   :func:`~llmkit._litellm.astream_tools`), because the consumer parked on the
   result is off running its tools.
@@ -149,10 +149,11 @@ async def tool_llm_call_stream(
     ``tool_calls`` and the turn's ``usage`` — the streamed transport asks for
     ``stream_options={"include_usage": True}``, so a streamed tool turn keeps
     the usage the buffered lane records rather than logging nulls. A consumer
-    that abandons the stream before the result records
+    that closes the stream before the result records
     :data:`~llmkit.calls.STREAM_ABANDONED_ERROR` over the partial transcript,
-    never a clean ``ok``; taking the result and stopping is a *completed* call
-    and records as one.
+    while cancellation during a pull records ``CancelledError``. Taking the
+    result and stopping is a completed call. Its duration excludes the
+    consumer's subsequent tool work.
 
     ``retry`` is the transient-error budget, and it behaves as it does on the
     text stream: a partially-consumed stream cannot be transparently
@@ -350,6 +351,7 @@ async def _stream_tools_once(
     # First ``__anext__`` runs here, in the consumer's context — the same place
     # the transport's acquire stamps the wait, so reset/stamp/read stay
     # coherent. See ``calls/stream.py``.
+    run_id = get_run_id()
     begin_queue_wait()
     definitions = {definition.name: definition for definition in tools}
     accumulated: list[str] = []
@@ -364,14 +366,16 @@ async def _stream_tools_once(
     # The latch that separates "abandoned mid-flight" from "took the result and
     # stopped". Set *before* the terminal yield, because that is where an
     # idiomatic consumer's ``break`` throws ``GeneratorExit`` into this frame.
-    completed = False
+    completed_at: float | None = None
     # What the transport actually sent, copied once, before the first yield:
     # until then every line here runs inside the consumer's first ``__anext__``,
     # the same context the funnel stamped. After a yield the consumer's own
     # llmkit calls may restamp that context, so it is never read again (see
     # :func:`llmkit._litellm.sent_temperature`).
     sent_temperature = temperature
+    queue_wait_ms: float | None = None
     captured = False
+    submit_only = False
     # When the provider's first wire frame of any kind arrived, reported by the
     # transport: a tool-only round yields nothing here until it is assembled.
     first_chunk_at: float | None = None
@@ -409,6 +413,7 @@ async def _stream_tools_once(
             async for item in transport:
                 if not captured:
                     sent_temperature = _litellm.sent_temperature(temperature)
+                    queue_wait_ms = current_queue_wait_ms()
                     captured = True
                 if isinstance(item, str):
                     accumulated.append(item)
@@ -446,22 +451,17 @@ async def _stream_tools_once(
                     invalid_calls,
                     native_finish_reason,
                 )
-                completed = True
+                completed_at = time.monotonic()
                 yield result
-    except (GeneratorExit, asyncio.CancelledError):
-        # The consumer abandoned the stream. Both are BaseExceptions, so
-        # without this clause they would bypass the handler below while the
-        # ``finally`` still wrote a record with ``error=None`` — a truncated
-        # turn indistinguishable from one the model finished. Always re-raise:
-        # swallowing GeneratorExit is illegal and swallowing cancellation
-        # would break task teardown.
-        #
-        # The latch is what keeps this honest in *both* directions. A consumer
-        # that received the result and closed the generator is parked on the
-        # terminal yield with ``completed`` already set, and its close is a
-        # completion, not an abandonment; anything earlier is a real one.
-        if not completed:
+    except GeneratorExit:
+        if completed_at is None:
+            submit_only = True
             error = STREAM_ABANDONED_ERROR
+        raise
+    except asyncio.CancelledError as exc:
+        if completed_at is None:
+            submit_only = True
+            error = error_text(exc)
         raise
     except Exception as exc:
         error = error_text(exc)
@@ -478,7 +478,7 @@ async def _stream_tools_once(
         raise
     except BaseException as exc:
         # Any other ``BaseException`` (a ``KeyboardInterrupt`` or
-        # ``SystemExit`` raised inside the attempt) bypasses both clauses
+        # ``SystemExit`` raised inside the attempt) bypasses the clauses
         # above, so the ``finally`` would record the turn as a clean one.
         # Recorded as the error it is, and re-raised untouched.
         error = error_text(exc)
@@ -487,7 +487,9 @@ async def _stream_tools_once(
         if not captured:
             # Nothing was yielded, so this is still the funnel's context.
             sent_temperature = _litellm.sent_temperature(temperature)
+            queue_wait_ms = current_queue_wait_ms()
         resolved_model, resolved_provider = resolve_model_and_provider(model, provider)
+        end_t = completed_at if completed_at is not None else time.monotonic()
         record = LLMCallRecord(
             started_at=started_at,
             feature=feature,
@@ -495,7 +497,7 @@ async def _stream_tools_once(
             model=resolved_model,
             provider=resolved_provider,
             temperature=sent_temperature,
-            duration_ms=(time.monotonic() - start_t) * 1000,
+            duration_ms=(end_t - start_t) * 1000,
             schema=TOOL_STREAM_LOG_SCHEMA,
             prompt=snapshot_prompt(prompt),
             requests=snapshot_data(requests),
@@ -513,8 +515,8 @@ async def _stream_tools_once(
             reasoning_effort=reasoning_effort,
             call_id=call_id,
             attempt=attempt,
-            queue_wait_ms=current_queue_wait_ms(),
-            run_id=get_run_id(),
+            queue_wait_ms=queue_wait_ms,
+            run_id=run_id,
             tools=snapshot_data([definition.to_litellm() for definition in tools]),
             tool_calls=[call.to_wire() for call in result.tool_calls]
             if result is not None
@@ -531,7 +533,7 @@ async def _stream_tools_once(
                 (first_chunk_at - start_t) * 1000 if first_chunk_at is not None else None
             ),
         )
-        if error == STREAM_ABANDONED_ERROR:
+        if submit_only:
             # Capture and submit without awaiting or running sink I/O while
             # GeneratorExit / cancellation unwinds. Delivery may finish later.
             submit_record_call(record)

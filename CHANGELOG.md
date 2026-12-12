@@ -70,6 +70,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Stream cancellation has a distinct error.** A cancellation delivered
+  into a text or tool stream or a cached replay now records `CancelledError`
+  with any message. Closing an incomplete stream between items still records
+  `STREAM_ABANDONED_ERROR`. Both paths submit the record without waiting.
+- **Streams keep their starting run.** Each attempt or cache replay now
+  resolves `run_id` at its start and retains it through completion or close,
+  even when it was `None`. Later changes to scope, process default or
+  `LLMKIT_RUN_ID` apply to subsequent lookups.
+
 - **Small log indexes now rotate daily** when age retention is enabled.
   Housekeeping rotates the whole index once a call start reaches 24 hours,
   so old entries and provider error excerpts can eventually age out even
@@ -84,6 +93,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   line could exceed the size POSIX appends write whole.
 
 ### Fixed
+
+- Text and tool streams retain their own `queue_wait_ms` even when the
+  consumer makes another call between chunks.
+- A completed tool stream's `duration_ms` stops when the final result is
+  assembled, excluding time the consumer spends running tools afterward.
 
 - **A child forked right after import no longer crashes or hangs with LiteLLM
   1.113.** LiteLLM 1.113 fetches its model cost map on a background thread
@@ -158,8 +172,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `KeyboardInterrupt` or `SystemExit` raised inside a `text_llm_call_stream`
   attempt or cache-hit replay, or a `tool_llm_call_stream` attempt, was
   recorded `# ok` with `error: null`. It is now recorded as `KeyboardInterrupt`
-  (or `"<Type>: <message>"`) and raised. Abandonment and cancellation keep the
-  abandoned-stream marker.
+  (or `"<Type>: <message>"`) and raised.
 
 - **An interrupt on the sync loop no longer breaks later sync calls.** A
   `KeyboardInterrupt` or `SystemExit` raised inside a `*_sync` call or a step

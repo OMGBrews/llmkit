@@ -18,7 +18,7 @@ mid-stream, which the public fake cannot do (it fails or waits only before the
 first chunk).
 
 Mutation check (recorded per the resolved-sibling convention): with the
-``if not completed:`` guard removed from ``_stream_tools_once``'s abandonment
+``if completed_at is None:`` guard removed from ``_stream_tools_once``'s abandonment
 arm, ``test_taking_the_result_and_stopping_is_a_completed_call_not_an_abandonment``
 fails — the idiomatic consumer's record carries ``STREAM_ABANDONED_ERROR``
 beside populated ``tool_calls``; restored, it passes.
@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import cast, final
 from unittest.mock import MagicMock, patch
 
@@ -45,6 +46,7 @@ from llmkit import (
     ToolChoiceUnsupportedError,
     ToolDefinition,
     ToolName,
+    capture_llm_records,
     flush_llm_logs_async,
     make_provider,
     tool_llm_call_stream,
@@ -706,8 +708,8 @@ async def test_transport_ignores_choiceless_keepalive_frames() -> None:
     assert isinstance(items[-1], StreamedToolTurn)
 
 
-async def test_cancelling_the_consumer_records_the_abandonment() -> None:
-    """Cancellation mid-stream takes the same honest-record path as a break."""
+async def test_cancelling_the_consumer_records_cancellation() -> None:
+    """Cancellation mid-stream reaches the sink with its own error."""
     park = asyncio.Event()
     first = asyncio.Event()
 
@@ -738,7 +740,7 @@ async def test_cancelling_the_consumer_records_the_abandonment() -> None:
             await task
         assert await flush_llm_logs_async()
 
-    assert any(record.error == STREAM_ABANDONED_ERROR for record in records)
+    assert any(record.error == "CancelledError" for record in records)
 
 
 async def test_transport_prices_the_tool_stream_end() -> None:
@@ -755,3 +757,29 @@ async def test_transport_prices_the_tool_stream_end() -> None:
     assert isinstance(turn, StreamedToolTurn)
     assert turn.approximate_cost == 0.012
     assert turn.usage == WireUsage(10, 5, 15)
+
+
+async def test_duration_stops_at_turn_assembly() -> None:
+    """Advance only the recording clock, including time spent building the result."""
+    now = 10.0
+
+    def timed[**P](build: Callable[P, ToolCallResult]) -> Callable[P, ToolCallResult]:
+        def assemble(*args: P.args, **kwargs: P.kwargs) -> ToolCallResult:
+            nonlocal now
+            result = build(*args, **kwargs)
+            now += 0.25
+            return result
+
+        return assemble
+
+    with (
+        install(lambda _r: Reply(tool_calls=[_add_call()])),
+        capture_llm_records() as records,
+        patch("llmkit.calls.tool_stream.time", SimpleNamespace(monotonic=lambda: now)),
+        patch("llmkit.calls.tool_stream.ToolCallResult", timed(ToolCallResult)),
+    ):
+        stream = tool_llm_call_stream("add", [_add_tool()], feature="chat")
+        assert isinstance(await anext(stream), ToolCallResult)
+        now += 5.0
+        await stream.aclose()
+    assert records[0].duration_ms == 250.0

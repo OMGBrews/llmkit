@@ -33,9 +33,11 @@ lives here so the next family added does not become another copy:
 
 The **queue-wait protocol** is a cross-module contract worth stating where the
 scaffold lives: every attempt calls
-:func:`~llmkit.rate_limiting.begin_queue_wait` before the transport runs and
-reads :func:`~llmkit.rate_limiting.current_queue_wait_ms` when it builds the
-record. Skipping the reset does not fail loudly — it silently attributes a
+:func:`~llmkit.rate_limiting.begin_queue_wait` before the transport runs.
+Buffered calls read :func:`~llmkit.rate_limiting.current_queue_wait_ms` at
+record construction. Streams copy the wait before yielding control to the
+consumer, or at cleanup if the transport yielded nothing. Cache hits pass
+``None``. Skipping the reset does not fail loudly — it silently attributes a
 previous attempt's queueing to an attempt that never queued.
 """
 
@@ -88,9 +90,7 @@ from llmkit.options import (
 )
 from llmkit.providers import LLMProviderInterface, Provider, coerce_call_provider
 from llmkit.providers.base import active_config, client_configured
-from llmkit.rate_limiting import current_queue_wait_ms
 from llmkit.retry import RetryPolicy, claim_logical_call, count_extra_attempt, with_retries
-from llmkit.run_scope import get_run_id
 from llmkit.tools import TokenUsage, ToolCall, ToolDefinition, tool_result_message
 
 # One logger for the whole call surface, named explicitly rather than via
@@ -905,6 +905,8 @@ def build_text_record(
     provider: LLMProviderInterface | None,
     error: str | None,
     approximate_cost: float | None,
+    queue_wait_ms: float | None,
+    run_id: str | None,
     schema: str = "text",
     max_tokens: int | None = None,
     reasoning_effort: ReasoningEffort | None = None,
@@ -959,7 +961,7 @@ def build_text_record(
 
     Building is separate from recording on purpose: the buffered path hands
     the record to :func:`~llmkit.capture.record_call_async` for bounded waiting,
-    while abandoned streams capture and submit without waiting. Both deliver
+    while closed or cancelled streams submit without waiting. Both deliver
     sink I/O on the same worker; each caller picks its waiting behavior.
     """
     duration_ms = (time.monotonic() - start_t) * 1000
@@ -988,8 +990,8 @@ def build_text_record(
         reasoning_effort=reasoning_effort,
         call_id=call_id,
         attempt=attempt,
-        queue_wait_ms=None if cache_hit else current_queue_wait_ms(),
-        run_id=get_run_id(),
+        queue_wait_ms=queue_wait_ms,
+        run_id=run_id,
         usage=usage_log_dict(usage),
         cache_hit=cache_hit,
         source_call_id=source_call_id,

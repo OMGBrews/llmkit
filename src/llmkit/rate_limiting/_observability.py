@@ -22,9 +22,11 @@ The queue-wait protocol has three parties and is named rather than open-coded:
 the call layer calls :func:`begin_queue_wait` before handing an attempt to the
 transport, :meth:`~llmkit.rate_limiting.GlobalRateLimiter.acquire_async` calls
 :func:`stamp_queue_wait` the moment a slot is held, and the call layer reads
-:func:`current_queue_wait_ms` when it builds the attempt's record. The reset is
-what keeps a stale stamp from a previous attempt off an attempt that failed
-before ever acquiring.
+:func:`current_queue_wait_ms`. Streams copy the stamp on the first transport
+item, before the consumer can make another call in the same context. Buffered
+attempts and streams that receive no item read it at record construction.
+The reset keeps a previous wait off an attempt that never acquired a slot.
+Cache hits skip this protocol and record ``None``.
 """
 
 import contextlib
@@ -146,8 +148,7 @@ def current_queue_wait_ms() -> float | None:
 
     ``None`` means the attempt never completed an acquire: it failed before or
     during the gate phase, or it ran a transport that does not acquire at all.
-    Read by the call layer when it builds the attempt's
-    :class:`~llmkit.LLMCallRecord`.
+    A stream must save this value before yielding control to its consumer.
     """
     return _queue_wait_ms.get()
 

@@ -36,6 +36,7 @@ from llmkit import (
     text_llm_call_stream,
 )
 from llmkit.calls import STREAM_ABANDONED_ERROR
+from llmkit.capture import submit_record_call
 from llmkit.rate_limiting import GlobalRateLimiter
 from llmkit.retry import RetryPolicy, with_retries, with_retries_stream
 from llmkit.testing import Reply, TransportRequest, install
@@ -459,3 +460,25 @@ def test_stream_requests_are_byte_identical_with_and_without_a_cache() -> None:
         "max_tokens",
     }
     assert repr(without) == repr(with_cache)
+
+
+async def test_cancelled_replay_submits_without_waiting() -> None:
+    configure_llm_cache(InMemoryLLMCache())
+    provider = cache_provider()
+    with install(_InTurn()):
+        _ = await _chunks(provider=provider)
+        stream = text_llm_call_stream("q", feature="f", provider=provider)
+        with (
+            capture_llm_records() as records,
+            patch("llmkit.calls.stream.submit_record_call", wraps=submit_record_call) as submit,
+            patch("llmkit.calls.stream.record_call_async") as deliver,
+        ):
+            assert await anext(stream) == "one two"
+            with pytest.raises(asyncio.CancelledError, match="stop"):
+                _ = await stream.athrow(asyncio.CancelledError("stop"))
+
+    (hit,) = records
+    assert hit.cache_hit and hit.queue_wait_ms is None
+    assert hit.error == "CancelledError: stop"
+    submit.assert_called_once_with(hit)
+    deliver.assert_not_called()

@@ -62,7 +62,7 @@ def _capture_and_submit(record: LLMCallRecord) -> Receipt | None:
 
 
 def submit_record_call(record: LLMCallRecord) -> None:
-    """Capture and submit without waiting; safe during stream abandonment.
+    """Capture and submit without waiting during stream cancellation or abandonment.
 
     Sink I/O stays on the delivery worker. Rejection preserves record capture,
     and this nonwaiting path never promises or later appends a captured path.

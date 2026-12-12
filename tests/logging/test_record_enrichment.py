@@ -39,8 +39,11 @@ import yaml
 from llmkit import (
     LLMCallRecord,
     LocalYamlLogSink,
+    Provider,
     RetryPolicy,
+    ToolDefinition,
     capture_llm_records,
+    make_provider,
 )
 from llmkit import (
     calls as llm_calls,
@@ -160,6 +163,52 @@ async def test_queue_wait_recorded_when_transport_acquires() -> None:
     assert len(records) == 1
     assert records[0].queue_wait_ms is not None
     assert records[0].queue_wait_ms >= 0.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tools", [False, True], ids=["text", "tools"])
+async def test_stream_keeps_its_own_wait_across_a_queued_consumer_call(tools: bool) -> None:
+    """Both calls queue on the same gate and stamp the same task's context."""
+    configure_rate_limit(policy=RateLimitPolicy(max_concurrent=2))
+    provider = make_provider(Provider.OPENAI, api_key="fake")
+    gate = GlobalRateLimiter._get_async_gate(provider.name.casefold())
+    now = 0.0
+
+    async def release_slots() -> None:
+        # Release one slot per queued call. Advance only the limiter's clock,
+        # so the two waits are deterministic even on a busy runner.
+        nonlocal now
+        for delay in (0.125, 0.25):
+            while not gate._waiters:
+                await asyncio.sleep(0)
+            now += delay
+            gate.release()
+
+    stream = (
+        llm_calls.tool_llm_call_stream(
+            "hi",
+            [ToolDefinition.from_model("check", OkSchema, "Check")],
+            feature="stream",
+            provider=provider,
+        )
+        if tools
+        else llm_calls.text_llm_call_stream("hi", feature="stream", provider=provider)
+    )
+    with (
+        install(lambda _: Reply(chunks=["a", "b"])),
+        capture_llm_records() as records,
+        patch("llmkit.rate_limiting._tuning.now", new=lambda: now),
+    ):
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            await gate.acquire()
+            await gate.acquire()
+            _ = group.create_task(release_slots())
+            _ = await anext(stream)
+            _ = await llm_calls.text_llm_call("inner", feature="inner", provider=provider)
+            async for _ in stream:
+                pass
+
+    assert [(r.feature, r.queue_wait_ms) for r in records] == [("inner", 250.0), ("stream", 125.0)]
 
 
 @pytest.mark.asyncio

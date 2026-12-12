@@ -9,16 +9,17 @@ missing key. Set a run id once and every record — and every ``index.jsonl``
 line — carries it, so ``jq 'select(.run_id == "…")'`` over the shared index
 replaces guessing at a time range.
 
-**Three layers, most specific wins.** :func:`get_run_id` resolves them on every
-record build:
+**Three layers, most specific wins.** :func:`get_run_id` checks them in order:
 
 1. **A context scope** — :func:`run_scope`, held in a :class:`~contextvars.ContextVar`.
 2. **A process default** — :func:`set_run_id`, a plain module global.
 3. **The environment** — :data:`RUN_ID_ENV_VAR` (``LLMKIT_RUN_ID``), read fresh
    each time so a shell-launched process needs no code change at all.
 
-Anything unset falls through; all three unset means ``run_id=None`` and records
-identical to what llmkit wrote before this existed.
+If all three are unset, ``run_id`` is ``None``. Buffered calls resolve the id
+when building the record. Streams resolve it at the start of each attempt
+(including retries) or cache replay and keep that value, even ``None``,
+through completion or close.
 
 **Why two programmatic layers and not just the ContextVar.** They fail in
 opposite directions, and llmkit's own concurrency shapes hit both:
@@ -66,10 +67,8 @@ from typing import Final
 
 __all__ = ["RUN_ID_ENV_VAR", "get_run_id", "run_scope", "set_run_id"]
 
-#: Environment variable naming the run every record from this process belongs
-#: to. Read at record-build time (not cached at import), so a test or a host
-#: that mutates ``os.environ`` takes effect immediately. Lowest precedence: an
-#: explicit :func:`set_run_id` or :func:`run_scope` overrides it.
+#: Environment fallback read on each resolution. Changes affect the next
+#: lookup. An explicit :func:`set_run_id` or :func:`run_scope` overrides it.
 RUN_ID_ENV_VAR: Final = "LLMKIT_RUN_ID"
 
 # The context-scoped run id (:func:`run_scope`). ``None`` means "no scope
@@ -101,10 +100,9 @@ def _validate(run_id: str | None) -> str | None:
 def set_run_id(run_id: str | None) -> None:
     """Set the process-wide default run id, or clear it with ``None``.
 
-    Every record built afterwards — on any thread, on llmkit's persistent event
-    loop, from a ``*_sync`` helper or an ``async`` one — carries *run_id*, unless
-    an enclosing :func:`run_scope` overrides it. This is the setter for the
-    common case: one process, one run.
+    The default applies across threads and event loops unless an enclosing
+    :func:`run_scope` overrides it. A stream attempt or cache replay already
+    in progress keeps its starting id.
 
     Clearing with ``None`` removes the *programmatic* default only; a
     :data:`RUN_ID_ENV_VAR` in the environment then applies again, since it sits
@@ -119,7 +117,10 @@ def set_run_id(run_id: str | None) -> None:
 
 @contextlib.contextmanager
 def run_scope(run_id: str) -> Generator[None]:
-    """Tag every record built inside the ``with`` block with *run_id*.
+    """Set *run_id* for the current context inside the ``with`` block.
+
+    Enter the scope before creating a sync stream or starting an async
+    stream attempt or replay. Buffered calls use the scope at record creation.
 
     The context-scoped layer, for a host driving several runs in one process::
 
@@ -148,10 +149,9 @@ def get_run_id() -> str | None:
     """Resolve the run id in force right now, or ``None``.
 
     Context scope, then process default, then :data:`RUN_ID_ENV_VAR`; the first
-    one set wins and a blank environment variable counts as unset. Called at
-    record-build time by the call layer, so the answer tracks the *current*
-    scope and environment rather than whatever held when the module was
-    imported.
+    one set wins and a blank environment variable counts as unset. Streams
+    call this once per attempt or replay at its start. Buffered calls look
+    up the id when constructing the record.
     """
     scoped = _scoped_run_id.get()
     if scoped is not None:

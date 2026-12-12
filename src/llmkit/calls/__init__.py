@@ -3,9 +3,9 @@
 Every call builds an :class:`~llmkit.LLMCallRecord` (prompt, schema, response,
 duration, resolved model/provider, approximate cost, any provider error) and
 submits it for bounded delivery to the configured log sink. Ordinary sink
-exceptions are caught; calls wait at most 100 ms for delivery and abandonment
-submits without waiting. See :mod:`llmkit.capture` for capture and cancellation
-behavior.
+exceptions are caught. Calls wait at most 100 ms for delivery by default.
+Cancelled and abandoned streams submit without waiting. See :mod:`llmkit.capture`
+for capture and cancellation behavior.
 
 Each async call snapshots the prompt and offered tools when its body first
 executes, before cache access or rate-limit waits. Streams do so on their first

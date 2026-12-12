@@ -7,8 +7,11 @@ different problem from retrying an awaitable and both loops belong together.
 The record this family writes is honest about how the stream ended: a provider
 error logs that error, a length truncation logs
 :class:`~llmkit.OutputLimitError` over the partial transcript, and a consumer
-that abandons the stream mid-flight logs :data:`STREAM_ABANDONED_ERROR` —
-never a clean ``ok`` over a truncated transcript.
+that closes the stream mid-flight logs :data:`STREAM_ABANDONED_ERROR`.
+Cancellation during a pull records ``CancelledError``. Each attempt keeps its
+starting run and captures its own queue wait before yielding. Text duration
+includes time between pulls. A cache replay keeps its starting run but has
+no queue wait.
 
 It reads the response cache, with the same key as a buffered text call, but
 takes no part in the single flight: a stream's answer is complete only when its
@@ -45,13 +48,14 @@ from llmkit.exceptions import FinishReasonError, OutputLimitDiagnostics, OutputL
 from llmkit.logging.record import RequestSnapshot
 from llmkit.options import UNSET, LLMCallOptions, Unset
 from llmkit.providers import LLMProviderInterface, Provider
-from llmkit.rate_limiting import begin_queue_wait
+from llmkit.rate_limiting import begin_queue_wait, current_queue_wait_ms
 from llmkit.retry import RetryPolicy, with_retries_stream
+from llmkit.run_scope import get_run_id
 from llmkit.sync import iterate_sync
 from llmkit.tools import TokenUsage
 
-#: The ``error`` recorded when a stream's consumer abandons it mid-flight
-#: (breaks out / closes the generator / cancels the task). The verdict header
+#: The ``error`` recorded when a stream's consumer closes it mid-flight.
+#: Cancellation during a pull records ``CancelledError``. The verdict header
 #: then reads ``# ERROR`` with this marker, so a truncated transcript is never
 #: mistaken for one the model finished (a plain ``# ok`` over partial text).
 STREAM_ABANDONED_ERROR = "Abandoned: stream closed by consumer before completion"
@@ -89,13 +93,12 @@ async def text_llm_call_stream(
 
     Yields each chunk's textual content as it arrives. Callers parse the
     accumulated text themselves — typically as in-progress JSON, when the
-    prompt instructs the model to return JSON. One log record per call is
+    prompt instructs the model to return JSON. One log record per attempt is
     handed to the configured log sink (see
     :func:`~llmkit.configure_llm_logging`) after the stream finishes, errors,
-    or is abandoned by its consumer — an abandoned stream records the partial
-    transcript with :data:`STREAM_ABANDONED_ERROR` as its error, never a clean
-    ``ok`` — mirroring :func:`structured_llm_call`'s logging contract so the
-    invocation appears in the same per-feature analysis tooling.
+    or closes early. Early close records :data:`STREAM_ABANDONED_ERROR` over
+    the partial transcript. Cancellation while awaiting the next chunk
+    records ``CancelledError``.
 
     ``max_tokens`` caps the streamed completion length and
     ``reasoning_effort`` controls provider thinking tokens — parity with
@@ -189,14 +192,21 @@ async def text_llm_call_stream(
             # would need its own ``aclosing`` for the abandoned record to be
             # captured and submitted deterministically. The hit never touches the transport,
             # so it takes no slot and never calls ``begin_queue_wait``.
+            run_id = get_run_id()
+            submit_only = False
             error: str | None = None
             try:
                 # A stored empty answer yields nothing, as a live empty stream
                 # does; its hit is still recorded.
                 if entry.response:
                     yield entry.response
-            except (GeneratorExit, asyncio.CancelledError):
+            except GeneratorExit:
+                submit_only = True
                 error = STREAM_ABANDONED_ERROR
+                raise
+            except asyncio.CancelledError as exc:
+                submit_only = True
+                error = error_text(exc)
                 raise
             except BaseException as exc:
                 # An ordinary error, or a ``KeyboardInterrupt`` / ``SystemExit``
@@ -205,6 +215,8 @@ async def text_llm_call_stream(
                 raise
             finally:
                 record = build_text_record(
+                    queue_wait_ms=None,
+                    run_id=run_id,
                     started_at=started_at,
                     feature=feature,
                     label=label,
@@ -226,8 +238,8 @@ async def text_llm_call_stream(
                     requested_service_tier=requested_tier(args),
                 )
                 # The same record-step split as ``_stream_once``, for the same
-                # reason: never suspend while abandonment is unwinding.
-                if error == STREAM_ABANDONED_ERROR:
+                # reason: never suspend during close or cancellation.
+                if submit_only:
                     submit_record_call(record)
                 else:
                     _ = await record_call_async(record)
@@ -372,9 +384,8 @@ async def _stream_once(
     loop there wraps this so each attempt writes its own log record (the
     one-attempt-one-log contract `capture_llm_log_paths` relies on). The
     record is honest about *how* the stream ended: a provider error logs
-    that error, and a consumer that abandons the stream mid-flight (close /
-    cancellation) logs :data:`STREAM_ABANDONED_ERROR` — never a clean ``ok``
-    over a truncated transcript. ``call_id``/``attempt`` arrive as plain
+    that error, early close logs :data:`STREAM_ABANDONED_ERROR`, and
+    cancellation logs ``CancelledError``. ``call_id``/``attempt`` arrive as plain
     parameters (this is a module-level generator with no enclosing closure,
     and ContextVars set in a generator body leak into the consumer's
     context — see the caller).
@@ -387,6 +398,7 @@ async def _stream_once(
     # This runs at first ``__anext__`` — consumer context, like every other
     # line of this generator body — which is exactly where the transport's
     # acquire will stamp it, so reset/stamp/read stay coherent.
+    run_id = get_run_id()
     begin_queue_wait()
     accumulated: list[str] = []
     error: str | None = None
@@ -402,7 +414,9 @@ async def _stream_once(
     # llmkit calls may restamp that context, so it is never read again (see
     # :func:`llmkit._litellm.sent_temperature`).
     sent_temperature = temperature
+    queue_wait_ms: float | None = None
     captured = False
+    submit_only = False
     # When the provider's first wire frame of any kind arrived; the transport
     # reports it, because this loop sees only text and the terminal item.
     first_chunk_at: float | None = None
@@ -435,6 +449,7 @@ async def _stream_once(
         ):
             if not captured:
                 sent_temperature = _litellm.sent_temperature(temperature)
+                queue_wait_ms = current_queue_wait_ms()
                 captured = True
             if isinstance(chunk, _litellm.StreamedTextEnd):
                 # Record data, never a delta: it stays out of the transcript.
@@ -446,16 +461,13 @@ async def _stream_once(
             if chunk:
                 accumulated.append(chunk)
                 yield chunk
-    except (GeneratorExit, asyncio.CancelledError):
-        # The *consumer* abandoned the stream (broke out / closed the
-        # generator / cancelled the task) — both are BaseExceptions, so
-        # without this clause they would bypass the except below and the
-        # finally would log the partial transcript with ``error=None``,
-        # indistinguishable from a stream the model finished. Mark it
-        # honestly and always re-raise: swallowing GeneratorExit is illegal
-        # (RuntimeError: generator ignored GeneratorExit) and swallowing
-        # cancellation would break task teardown.
+    except GeneratorExit:
+        submit_only = True
         error = STREAM_ABANDONED_ERROR
+        raise
+    except asyncio.CancelledError as exc:
+        submit_only = True
+        error = error_text(exc)
         raise
     except Exception as exc:
         error = error_text(exc)
@@ -473,7 +485,7 @@ async def _stream_once(
         raise
     except BaseException as exc:
         # Any other ``BaseException`` (a ``KeyboardInterrupt`` or
-        # ``SystemExit`` raised inside the attempt) bypasses both clauses
+        # ``SystemExit`` raised inside the attempt) bypasses the clauses
         # above, so the ``finally`` would record the stream as one the model
         # finished. Recorded as the error it is, and re-raised untouched.
         error = error_text(exc)
@@ -482,7 +494,10 @@ async def _stream_once(
         if not captured:
             # Nothing was yielded, so this is still the funnel's context.
             sent_temperature = _litellm.sent_temperature(temperature)
+            queue_wait_ms = current_queue_wait_ms()
         record = build_text_record(
+            queue_wait_ms=queue_wait_ms,
+            run_id=run_id,
             started_at=started_at,
             feature=feature,
             label=label,
@@ -509,7 +524,7 @@ async def _stream_once(
             requested_service_tier=tiers.requested,
             served_service_tier=tiers.served,
         )
-        if error == STREAM_ABANDONED_ERROR:
+        if submit_only:
             # Capture and submit without awaiting or running sink I/O while
             # GeneratorExit / cancellation unwinds. Delivery may finish later.
             submit_record_call(record)
