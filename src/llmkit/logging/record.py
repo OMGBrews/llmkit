@@ -22,9 +22,13 @@ INDEX_FILENAME = "index.jsonl"
 class RequestSnapshot(TypedDict):
     """One attempted llmkit dispatch, detached from transport working data.
 
-    ``settings`` contains only allowlisted prepared request data, never raw
-    provider kwargs, credentials or a provider's non-numeric ``timeout`` object. This observes llmkit's LiteLLM invocations,
-    including repair and temperature reissues, not SDK-internal activity.
+    ``settings`` contains only allowlisted data prepared for LiteLLM, including
+    ``parallel_tool_calls``, ``service_tier`` and ``speed`` when present. From
+    ``extra_body`` and ``stream_options`` it keeps only the nested fields
+    ``extra_body.provider.require_parameters``, ``extra_body.reasoning.effort``
+    and ``stream_options.include_usage``. It never includes credentials, raw
+    provider kwargs or a provider's non-numeric ``timeout`` object. History
+    covers repairs and temperature reissues but excludes SDK-internal activity.
     """
 
     messages: list[dict[str, object]]

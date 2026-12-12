@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Request history shows more of what llmkit prepares for LiteLLM.**
+  `requests[].settings` now records `parallel_tool_calls`, translated
+  `service_tier` or `speed`, and the nested fields
+  `extra_body.provider.require_parameters`, `extra_body.reasoning.effort`
+  and `stream_options.include_usage` when present. Other fields under
+  `extra_body` and `stream_options` stay out of the record.
 - **Records say whether a fake answered.** `LLMCallRecord.transport` is
   `"fake"` when an `llmkit.testing` fake was installed when the record was
   built and `"provider"` otherwise, on every lane, cache hits included

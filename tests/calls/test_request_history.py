@@ -24,11 +24,13 @@ from llmkit import (
     capture_llm_records,
 )
 from llmkit.calls import STREAM_ABANDONED_ERROR
+from llmkit.providers import AnthropicProvider, OpenAIProvider, OpenRouterProvider
 from llmkit.rate_limiting import GlobalRateLimiter, RateLimitSlot
 from llmkit.testing import FakeToolCall, Reply, TransportRequest, install
 from tests._support import OkSchema
 from tests.calls.test_input_snapshots import (
     LANES,
+    Stream,
     begin,
     finish,
     inputs,
@@ -39,7 +41,12 @@ from tests.calls.test_input_snapshots import (
 )
 
 
-async def test_instructor_repair_history_keeps_each_prepared_request_and_original_prompt() -> None:
+@pytest.mark.parametrize("single", [True, False])
+async def test_instructor_repair_history_keeps_each_prepared_request_and_original_prompt(
+    single: bool,
+) -> None:
+    p = provider()
+    p.single_tool_call_per_schema = single
     prompt: list[ChatMessage] = [{"role": "user", "content": "original question"}]
     expected = deepcopy(prompt)
     dispatched: list[dict[str, object]] = []
@@ -60,7 +67,7 @@ async def test_instructor_repair_history_keeps_each_prepared_request_and_origina
 
     with patch("llmkit._litellm.litellm.acompletion", dispatch), capture_llm_records() as records:
         result = await calls.structured_llm_call(
-            prompt, OkSchema, feature="history", provider=provider(), retry=NO_RETRY
+            prompt, OkSchema, feature="history", provider=p, retry=NO_RETRY
         )
     assert result == OkSchema(ok=True)
     assert len(records) == 1
@@ -68,12 +75,137 @@ async def test_instructor_repair_history_keeps_each_prepared_request_and_origina
     assert record.prompt == expected
     assert [r["repair"] for r in record.requests] == [False, True]
     assert [r["messages"] for r in record.requests] == [r["messages"] for r in dispatched]
+    assert len(dispatched) == 2
+    for request, sent in zip(record.requests, dispatched, strict=True):
+        for data in (sent, request["settings"]):
+            if single:
+                assert data["parallel_tool_calls"] is False
+            else:
+                assert "parallel_tool_calls" not in data
     assert len(record.requests[1]["messages"]) > len(record.requests[0]["messages"])
     assert record.requests[0]["messages"][0]["role"] == "system"
     # Both histories are separately owned even where their messages are equal.
     record.requests[1]["messages"][0]["content"] = "edited repair record"
     assert record.requests[0]["messages"] == dispatched[0]["messages"]
     assert record.prompt == expected
+
+
+@pytest.mark.parametrize(
+    ("route", "tier", "expected"),
+    [
+        ("anthropic", "default", {"service_tier": "standard_only"}),
+        ("anthropic", "priority", {"speed": "fast"}),
+        ("openai", "flex", {"service_tier": "flex"}),
+        ("openai", None, {}),
+    ],
+)
+async def test_history_records_prepared_tier(
+    route: str, tier: str | None, expected: dict[str, str]
+) -> None:
+    p = (
+        AnthropicProvider(api_key="secret")
+        if route == "anthropic"
+        else OpenAIProvider(api_key="secret")
+    )
+    sent: dict[str, object] = {}
+
+    async def dispatch(**kwargs: object) -> object:
+        sent.update(kwargs)
+        return response("done")
+
+    with (
+        patch("llmkit.providers.anthropic._supports_fast_mode", return_value=True),
+        patch("llmkit.providers.anthropic._litellm_sends_service_tier", return_value=True),
+        patch("llmkit._litellm.litellm.acompletion", dispatch),
+        capture_llm_records() as records,
+    ):
+        _ = await calls.text_llm_call(
+            "original", feature="history", provider=p, service_tier=tier, retry=NO_RETRY
+        )
+    (request,) = records[0].requests
+    for data in (sent, request["settings"]):
+        assert {k: data[k] for k in ("service_tier", "speed") if k in data} == expected
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "native"),
+    [
+        ("openai/gpt-5", None, None),
+        ("openai/gpt-5", "lowest", "none"),
+        ("google/gemini-2.5-pro", "lowest", "minimal"),
+    ],
+)
+async def test_openrouter_history_records_merged_body(
+    model: str, effort: str | None, native: str | None
+) -> None:
+    p = OpenRouterProvider(api_key="secret", model=model)
+    expected: dict[str, object] = {"provider": {"require_parameters": True}}
+    if native is not None:
+        expected["reasoning"] = {"effort": native}
+
+    async def dispatch(**kwargs: object) -> object:
+        assert kwargs["extra_body"] == expected
+        return response("done")
+
+    with patch("llmkit._litellm.litellm.acompletion", dispatch), capture_llm_records() as records:
+        _ = await calls.text_llm_call(
+            "original", feature="history", provider=p, reasoning_effort=effort, retry=NO_RETRY
+        )
+    (request,) = records[0].requests
+    assert request["settings"]["extra_body"] == expected
+
+
+@pytest.mark.parametrize("lane", ["text_stream", "tool_stream"])
+@pytest.mark.parametrize("malformed", [False, True])
+async def test_history_filters_provider_fields_without_changing_stream_dispatch(
+    lane: str, malformed: bool
+) -> None:
+    p = provider()
+    p.single_tool_call_per_schema = True
+    body = {
+        "provider": {"require_parameters": 1 if malformed else False, "token": "secret"},
+        "reasoning": {"effort": {"key": "secret"} if malformed else "low", "token": "secret"},
+        "private": {"key": "secret"},
+    }
+    custom = {
+        "api_key": "secret",
+        "extra_headers": {"Authorization": "secret"},
+        "custom_provider_data": "secret",
+        "extra_body": body,
+        "stream_options": {"include_usage": "secret" if malformed else False, "token": "secret"},
+    }
+    p.completion_kwargs = MagicMock(return_value=custom)
+    expected = deepcopy(custom)
+
+    async def dispatch(**kwargs: object) -> Stream:
+        assert {key: kwargs[key] for key in expected} == expected
+        assert "parallel_tool_calls" not in kwargs
+        cast("dict[str, object]", kwargs["extra_body"]).clear()
+        return Stream()
+
+    prompt, tools = inputs()
+    with patch("llmkit._litellm.litellm.acompletion", dispatch), capture_llm_records() as records:
+        stream = (
+            calls.text_llm_call_stream(prompt, feature="history", provider=p, retry=NO_RETRY)
+            if lane == "text_stream"
+            else calls.tool_llm_call_stream(
+                prompt, tools, feature="history", provider=p, retry=NO_RETRY
+            )
+        )
+        _ = [event async for event in stream]
+    (request,) = records[0].requests
+    settings = request["settings"]
+    assert "secret" not in str(records[0].requests)
+    assert "parallel_tool_calls" not in settings
+    if malformed:
+        assert "extra_body" not in settings
+        assert "stream_options" not in settings
+    else:
+        assert settings["extra_body"] == {
+            "provider": {"require_parameters": False},
+            "reasoning": {"effort": "low"},
+        }
+        assert settings["stream_options"] == {"include_usage": False}
 
 
 class Count(BaseModel):
@@ -88,6 +220,8 @@ async def test_tool_repair_logs_original_prompt_and_schema_despite_caller_mutati
     tool = ToolDefinition.from_model("count", Count)
     tools = [tool]
     expected_tools = [deepcopy(tool.to_litellm())]
+    p = provider()
+    p.single_tool_call_per_schema = True
     answers = 0
 
     def answer(_request: TransportRequest) -> Reply:
@@ -104,13 +238,13 @@ async def test_tool_repair_logs_original_prompt_and_schema_despite_caller_mutati
     with install(answer) as fake, capture_llm_records() as records:
         if lane == "tool":
             result = await calls.tool_llm_call(
-                prompt, tools, feature="history", provider=provider(), retry=retry
+                prompt, tools, feature="history", provider=p, retry=retry
             )
         else:
             events = [
                 event
                 async for event in calls.tool_llm_call_stream(
-                    prompt, tools, feature="history", provider=provider(), retry=retry
+                    prompt, tools, feature="history", provider=p, retry=retry
                 )
             ]
             result = events[-1]
@@ -120,6 +254,11 @@ async def test_tool_repair_logs_original_prompt_and_schema_despite_caller_mutati
     assert [r.requests[0]["repair"] for r in records] == [False, True]
     assert [r.requests[0]["messages"] for r in records] == [list(r.messages) for r in fake.requests]
     assert [r.requests[0]["tools"] for r in records] == [expected_tools, expected_tools]
+    for record in records:
+        settings = record.requests[0]["settings"]
+        assert "parallel_tool_calls" not in settings
+        if lane == "tool_stream":
+            assert settings["stream_options"] == {"include_usage": True}
     error_content = records[1].requests[0]["messages"][2]["content"]
     assert isinstance(error_content, str)
     assert error_content.startswith("ERROR: ")
@@ -328,6 +467,7 @@ async def test_mutation_between_chunks_and_abandonment_preserve_history(lane: st
         _ = await anext(stream)
         mutate(prompt, tools, "between chunks")
         await stream.aclose()
+    assert records[0].requests[0]["settings"]["stream_options"] == {"include_usage": True}
     assert records[0].error == STREAM_ABANDONED_ERROR
     assert records[0].prompt == expected
     assert len(records[0].requests) == 1

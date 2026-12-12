@@ -1130,12 +1130,20 @@ conversation list, including on tool repair attempts. `requests` is an ordered
 list of detached `RequestSnapshot` dictionaries for that record's attempt.
 Join records by `call_id` and `attempt` to read the invocation's history. Each
 entry has `messages` as prepared for LiteLLM, offered wire `tools`, a `repair`
-flag, and a `settings` mapping. Settings use an explicit allowlist: routed
+flag, and a `settings` mapping. The settings allowlist covers the routed
 model, stream flag, temperature, max tokens, reasoning effort, timeout, tool
-choice, response-format/schema data and `additional_drop_params`, when present.
-Credentials, headers, provider objects and model classes are excluded. So is a
-non-numeric provider `timeout`, such as an `httpx.Timeout` from
-`completion_kwargs()`: LiteLLM alone applies it, and `settings` omits it.
+choice, response-format/schema data and `additional_drop_params`. It also
+includes `parallel_tool_calls`, `service_tier` and `speed` when present, as
+prepared for LiteLLM. For example, Anthropic's `default` tier appears as
+`service_tier: standard_only`.
+
+Across providers, `settings` preserves only three nested fields from
+`extra_body` and `stream_options` in their original structure. These are
+`extra_body.provider.require_parameters` (boolean),
+`extra_body.reasoning.effort` (string) and `stream_options.include_usage`
+(boolean). Settings never include credentials, headers, provider objects or
+model classes. LiteLLM alone applies a non-numeric provider `timeout`, such as
+an `httpx.Timeout` from `completion_kwargs()`, so `settings` omits it.
 
 The history includes each dispatch llmkit controls: normal attempts, buffered
 and streamed tool repairs, Instructor's in-call repairs and temperature reissues. A

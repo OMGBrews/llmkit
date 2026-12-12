@@ -401,6 +401,43 @@ def _transport_owned(key: str, value: object) -> bool:
     return key == "timeout" and value is not None and not isinstance(value, (int, float))
 
 
+def _recorded_settings(kwargs: dict[str, object]) -> dict[str, object]:
+    settings = {
+        key: kwargs[key]
+        for key in _RECORDED_SETTINGS
+        if key in kwargs and not _transport_owned(key, kwargs[key])
+    }
+
+    # Provider kwargs are borrowed by dispatch. Read only plain data at
+    # approved paths, without copying or traversing arbitrary siblings.
+    def fields(value: object) -> dict[str, object]:
+        return cast("dict[str, object]", value) if type(value) is dict else {}
+
+    parallel = kwargs.get("parallel_tool_calls")
+    if isinstance(parallel, bool):
+        settings["parallel_tool_calls"] = parallel
+    for key in ("service_tier", "speed"):
+        value = kwargs.get(key)
+        if type(value) is str:
+            settings[key] = value
+
+    body = fields(kwargs.get("extra_body"))
+    routing = fields(body.get("provider")).get("require_parameters")
+    effort = fields(body.get("reasoning")).get("effort")
+    recorded_body: dict[str, object] = {}
+    if isinstance(routing, bool):
+        recorded_body["provider"] = {"require_parameters": routing}
+    if type(effort) is str:
+        recorded_body["reasoning"] = {"effort": effort}
+    if recorded_body:
+        settings["extra_body"] = recorded_body
+
+    usage = fields(kwargs.get("stream_options")).get("include_usage")
+    if isinstance(usage, bool):
+        settings["stream_options"] = {"include_usage": usage}
+    return settings
+
+
 def _record_request(
     requests: list[RequestSnapshot] | None,
     kwargs: dict[str, object],
@@ -409,8 +446,10 @@ def _record_request(
 ) -> None:
     """Record the prepared dispatch before handing mutable data to transport.
 
-    Deliberately enumerate settings: credentials and arbitrary provider-native
-    kwargs must never enter request history. The history belongs to one outer
+    The allowlist includes parallel_tool_calls, service_tier and speed. Only
+    extra_body.provider.require_parameters, extra_body.reasoning.effort and
+    stream_options.include_usage survive from those nested objects. Credentials
+    and arbitrary provider kwargs never enter history. It belongs to one outer
     attempt and is passed explicitly, including across streamed yields.
     """
     if requests is None:
@@ -421,11 +460,7 @@ def _record_request(
                 messages=cast("list[dict[str, object]]", kwargs.get("messages", [])),
                 tools=cast("list[dict[str, object]]", kwargs.get("tools", [])),
                 repair=repair,
-                settings={
-                    key: kwargs[key]
-                    for key in _RECORDED_SETTINGS
-                    if key in kwargs and not _transport_owned(key, kwargs[key])
-                },
+                settings=_recorded_settings(kwargs),
             ),
             "request",
         )
