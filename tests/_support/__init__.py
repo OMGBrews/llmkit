@@ -63,7 +63,7 @@ def provider_mock(
 def make_record(**overrides: object) -> LLMCallRecord:
     """Build an :class:`LLMCallRecord` from sensible defaults, overriding any field."""
     base: dict[str, object] = {
-        "started_at": datetime(2026, 5, 31, 12, 0, 0, tzinfo=UTC),
+        "started_at": datetime.now(UTC),  # Fresh unless a test explicitly exercises age rotation.
         "feature": "extraction",
         "label": "summary",
         "model": "gemini-3.1-flash-lite",

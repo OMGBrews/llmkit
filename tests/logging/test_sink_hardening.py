@@ -41,6 +41,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast
 
@@ -569,7 +570,7 @@ def test_retention_days_negative_is_rejected(tmp_path: Path) -> None:
 @pytest.mark.parametrize("value", [0, -1])
 def test_max_index_bytes_zero_and_negative_are_rejected(tmp_path: Path, value: int) -> None:
     """A non-positive ``max_index_bytes`` rotates on every housekeeping pass,
-    so the ``index.jsonl`` the docs tell operators to scan never exists."""
+    leaving no active file after each pass."""
     with pytest.raises(ValueError, match="max_index_bytes") as excinfo:
         _ = LocalYamlLogSink(tmp_path, max_index_bytes=value)
     assert "None" in str(excinfo.value)
@@ -665,6 +666,135 @@ def test_prune_is_throttled_to_hourly(tmp_path: Path) -> None:
     _unthrottle(sink)
     assert sink.write_returning_path(_record()) is not None
     assert not stale.exists()
+
+
+@pytest.mark.parametrize("days", [1, 30])
+def test_index_age_uses_oldest_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, days: int
+) -> None:
+    now = datetime.now(UTC).replace(microsecond=0)
+    sink = LocalYamlLogSink(tmp_path, retention_days=days)
+    index = tmp_path / INDEX_FILENAME
+    # A long call finished second. Its local clock reads two hours later than UTC.
+    oldest = (now - timedelta(days=1)).astimezone(timezone(timedelta(hours=2)))
+    rows = "".join(json.dumps({"timestamp": t.isoformat()}) + "\n" for t in (now, oldest))
+    _ = index.write_text(rows)
+    monkeypatch.setattr(time, "time", lambda: now.timestamp() - 0.001)
+    assert sink._maybe_prune() is None
+    assert index.exists()
+    _unthrottle(sink)
+    monkeypatch.setattr(time, "time", now.timestamp)
+    assert sink._maybe_prune() is None
+    assert not index.exists()
+    [generation] = tmp_path.glob("index-*.jsonl")
+    assert generation.read_text() == rows
+
+
+def test_index_after_idle_gap(tmp_path: Path) -> None:
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    sink = LocalYamlLogSink(tmp_path, retention_days=30, max_index_bytes=None)
+    names: list[str] = []
+    # Simulate the initial batch before the long pause.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(time, "time", old.timestamp)
+        for _ in range(6):
+            path = sink.write_returning_path(_record(started_at=old, error="Error: stale"))
+            assert path is not None
+            names.append(path.name)
+            os.utime(path, (old.timestamp(), old.timestamp()))
+    active = tmp_path / INDEX_FILENAME
+    _age(active, days=40)
+    _unthrottle(sink)
+    fresh = sink.write_returning_path(_record(started_at=now))
+    assert fresh is not None and fresh.exists()
+    assert all(not (tmp_path / name).exists() for name in names)
+    assert not active.exists()
+    [generation] = tmp_path.glob("index-*.jsonl")
+    lines = generation.read_text().splitlines()
+    assert [json.loads(line)["file"] for line in lines] == [*names, fresh.name]
+    assert generation.stat().st_mtime > old.timestamp()
+    recent = tmp_path / "index-2026-01-01T00-00-00-000000.jsonl"
+    recent.touch()
+    _age(generation, days=31)
+    assert sink.write_returning_path(_record(started_at=now))
+    assert generation.exists()  # still throttled
+    _unthrottle(sink)
+    assert sink.write_returning_path(_record(started_at=now))
+    assert not generation.exists()
+    assert recent.exists()
+    assert len(active.read_text().splitlines()) == 2
+
+
+def test_invalid_index_rows_do_not_drive_rotation(tmp_path: Path) -> None:
+    sink = LocalYamlLogSink(tmp_path, retention_days=7, max_index_bytes=None)
+    index = tmp_path / INDEX_FILENAME
+    junk = (
+        b'\n\xff\n{\n[]\n{}\n{"timestamp":1}\n{"timestamp":"bad"}\n'
+        b'{"timestamp":"2000-01-01T12:00:00"}\n'
+    )
+    _ = index.write_bytes(junk)
+    for _ in range(2):
+        _unthrottle(sink)
+        assert sink._maybe_prune() is None
+        assert index.read_bytes() == junk
+    valid = b'{"timestamp":"2000-01-01T12:00:00Z"}\n'
+    _ = index.write_bytes(junk + valid)
+    _unthrottle(sink)
+    assert sink._maybe_prune() is None
+    [generation] = tmp_path.glob("index-*.jsonl")
+    assert generation.read_bytes() == junk + valid
+
+
+@pytest.mark.parametrize("invalid_env", [False, True])
+def test_size_only_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_env: bool
+) -> None:
+    index = tmp_path / INDEX_FILENAME
+    row = b'{"timestamp":"2000-01-01T12:00:00Z"}\n'
+    _ = index.write_bytes(row)
+    stale = tmp_path / "index-2000-01-01T12-00-00-000000.jsonl"
+    stale.touch()
+    _age(stale, days=40)
+    if invalid_env:
+        monkeypatch.setenv("LLMKIT_LOG_RETENTION_DAYS", "invalid")
+        sink = LocalYamlLogSink(tmp_path, max_index_bytes=len(row))
+    else:
+        sink = LocalYamlLogSink(tmp_path, retention_days=None, max_index_bytes=len(row))
+    assert sink._maybe_prune() is None
+    assert index.exists()
+    _ = index.write_bytes(row * 2)
+    _unthrottle(sink)
+    assert sink._maybe_prune() is None
+    assert not index.exists()
+    assert stale.exists()
+    [generation] = set(tmp_path.glob("index-*.jsonl")) - {stale}
+    assert generation.read_bytes() == row * 2
+
+
+def test_both_disabled_skip_housekeeping(tmp_path: Path) -> None:
+    sink = LocalYamlLogSink(tmp_path, retention_days=None, max_index_bytes=None)
+    assert sink.write_returning_path(_record())
+    assert sink._last_prune is None
+
+
+def test_both_triggers_preserve_existing_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 6, 1, tzinfo=UTC)
+    monkeypatch.setattr(time, "time", now.timestamp)
+    prior = tmp_path / "index-2026-06-01T00-00-00-000000.jsonl"
+    _ = prior.write_bytes(b"prior\n")
+    os.utime(prior, (now.timestamp(), now.timestamp()))
+    index = tmp_path / INDEX_FILENAME
+    old = b'{"timestamp":"2000-01-01T12:00:00Z"}\n'
+    _ = index.write_bytes(old)
+    sink = LocalYamlLogSink(tmp_path, retention_days=7, max_index_bytes=1)
+    assert sink._maybe_prune() is None
+    assert not index.exists()
+    assert prior.read_bytes() == b"prior\n"
+    [generation] = set(tmp_path.glob("index-*.jsonl")) - {prior}
+    assert generation.read_bytes() == old
 
 
 def test_oversized_index_rotates_without_losing_lines(tmp_path: Path) -> None:
@@ -828,10 +958,11 @@ def test_other_rotation_errors_still_count_as_housekeeping_failures(
     assert isinstance(
         sink._maybe_prune(), PermissionError
     )  # private: the housekeeping verdict under test
+    assert not list(tmp_path.glob("index-*.jsonl"))
 
 
-def test_max_index_bytes_none_never_rotates(tmp_path: Path) -> None:
-    """``max_index_bytes=None`` disables rotation entirely."""
+def test_max_index_bytes_none_keeps_young_index(tmp_path: Path) -> None:
+    """``max_index_bytes=None`` leaves a young index active."""
     sink = LocalYamlLogSink(tmp_path, max_index_bytes=None)
     for label in ("one", "two", "three"):
         _unthrottle(sink)
@@ -1044,6 +1175,7 @@ _WRITER = r"""
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 from llmkit import LocalYamlLogSink
@@ -1133,7 +1265,8 @@ def test_index_lines_from_concurrent_processes_stay_whole(tmp_path: Path) -> Non
     assert (torn, missing, len(labels)) == ([], [], len(expected))
 
 
-def test_index_rotates_while_another_writer_holds_it_open(tmp_path: Path) -> None:
+@pytest.mark.parametrize("by_age", [False, True])
+def test_index_rotates_while_another_writer_holds_it_open(tmp_path: Path, by_age: bool) -> None:
     """On POSIX, rotation renames the index even while another writer has it
     open for append, and that writer's line lands in the rotated generation.
 
@@ -1142,8 +1275,11 @@ def test_index_rotates_while_another_writer_holds_it_open(tmp_path: Path) -> Non
     line, and a later pass rotates it once the handle is closed.
     """
     index = tmp_path / INDEX_FILENAME
-    _ = index.write_text('{"file": "a.yaml"}\n' * 4, encoding="utf-8")
-    sink = LocalYamlLogSink(tmp_path, retention_days=None, max_index_bytes=10)
+    row = '{"file": "a.yaml", "timestamp": "2000-01-01T12:00:00Z"}'
+    _ = index.write_text((row + "\n") * 4, encoding="utf-8")
+    sink = LocalYamlLogSink(
+        tmp_path, retention_days=7 if by_age else None, max_index_bytes=None if by_age else 10
+    )
     # Opened exactly as ``_append_index`` opens it.
     with open(index, "a", encoding="utf-8", opener=open_private) as held:
         outcome = sink._maybe_prune()  # private: the housekeeping verdict under test
@@ -1160,9 +1296,7 @@ def test_index_rotates_while_another_writer_holds_it_open(tmp_path: Path) -> Non
         assert sink._maybe_prune() is None  # private: the retry once the handle is closed
         assert not index.exists()
     [rotated] = list(tmp_path.glob("index-*.jsonl"))
-    assert rotated.read_text(encoding="utf-8").splitlines() == ['{"file": "a.yaml"}'] * 4 + [
-        '{"file": "late.yaml"}'
-    ]
+    assert rotated.read_text(encoding="utf-8").splitlines() == [row] * 4 + ['{"file": "late.yaml"}']
 
 
 def test_sink_created_dir_and_files_are_usable_by_their_owner(tmp_path: Path) -> None:

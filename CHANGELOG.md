@@ -70,6 +70,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Small log indexes now rotate daily** when age retention is enabled.
+  Housekeeping rotates the whole index once a call start reaches 24 hours,
+  so old entries and provider error excerpts can eventually age out even
+  below the size limit. Read timestamped generations as well as `index.jsonl`,
+  which can be absent after rotation. `max_index_bytes=None` now disables
+  only size rotation. Set `retention_days=None` to disable age rotation
+  and deletion, or both to `None` to skip housekeeping.
 - **The index line's `error` is bounded.** An `error` longer than 500
   characters (`INDEX_ERROR_MAX_CHARS`) is cut on the `index.jsonl` line and
   ends with `[truncated; the full error is in the YAML file]`. The YAML body

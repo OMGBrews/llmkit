@@ -256,7 +256,7 @@ _RECORD_PATTERN = rf"{_TIMESTAMP_PATTERN}_.+_[0-9a-f]{{8}}\.yaml"
 #: the hidden ``.{record}.part`` temporary file a cut-short write leaves
 #: behind, and a rotated ``index-{timestamp}.jsonl`` generation. Anything else
 #: in the directory, whatever its extension, is not llmkit's to prune. The
-#: active ``index.jsonl`` matches none of them: it is never age-pruned.
+#: active ``index.jsonl`` matches none of them: it rotates before it can age out.
 PRUNABLE_NAME_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(_RECORD_PATTERN),
     re.compile(rf"\.{_RECORD_PATTERN}\.part"),

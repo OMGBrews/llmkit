@@ -68,18 +68,17 @@ network service. The most security-relevant surfaces are:
   [retention](README.md#retention-bounded-by-default). Set `LLMKIT_LOG_DIR`
   or pass `log_dir=` to keep records in a location you chose; those never
   fall back.
-- **Log retention** defaults to 30 days, with best-effort cleanup after
-  successful writes, at most once per hour. Inactive applications can leave
-  old logs indefinitely, and deletion failures can also leave files behind.
-  The active `index.jsonl` and the reader's guide `README.md` are not
-  age-pruned, and cleanup removes only files whose names llmkit generates,
-  never other files in the log directory.
-  Applications requiring a fixed
-  deletion deadline need their own cleanup policy. `LLMKIT_LOG_RETENTION_DAYS`
-  changes the default without a code change; an invalid value turns age
-  pruning off rather than deleting anything. See
-  [retention details](README.md#retention-bounded-by-default), including the
-  `retention_days=None` opt-out.
+- **Log retention** defaults to 30 days. With age retention enabled, the sink
+  rotates `index.jsonl` when its oldest valid call start reaches 24 hours.
+  Generations age out from their last append, so error excerpts can outlive
+  their YAML records and typically last up to about 31 days by default.
+  Cleanup runs after successful writes at most once per hour per sink.
+  Inactivity, failures and concurrent appends can delay it indefinitely.
+  Use your own cleanup policy for a fixed deletion deadline. The sink keeps
+  the reader's guide and removes only [generated names](README.md#retention-bounded-by-default).
+  `retention_days=None` or an invalid `LLMKIT_LOG_RETENTION_DAYS` without
+  an explicit override disables age rotation and deletion.
+  `max_index_bytes=None` disables only size rotation.
 - **Response caches** are opt-in and can contain sensitive responses. The host
   application and its [cache store](README.md#write-your-own-store) own access
   controls, tenant isolation, and expiry. Log permissions and retention do not

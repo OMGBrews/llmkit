@@ -16,13 +16,14 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
 import threading
 import time
 import traceback
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from importlib import metadata
 from pathlib import Path
 from typing import Any, cast, override
@@ -63,7 +64,7 @@ DEFAULT_RETENTION_DAYS = 30
 
 #: Default size bound for the active ``index.jsonl``: past this many bytes it
 #: is rotated to a date-stamped sibling (which then ages out under the same
-#: retention policy). ``None`` on the sink disables rotation.
+#: retention policy). ``None`` on the sink disables size rotation only.
 DEFAULT_MAX_INDEX_BYTES = 50 * 2**20
 
 #: The version of the on-disk record format this sink writes, stamped as
@@ -88,33 +89,33 @@ _GUIDE_TEXT = """\
 <!-- llmkit log guide; format_version: {format_version} -->
 # LLM call logs written by llmkit
 
-llmkit's records of LLM calls. This guide describes record format version {format_version};
-when several llmkit versions share the folder, trust each record's `format_version`.
+For record format version {format_version}; check each record's `format_version`.
 
-- **One `.yaml` file is one attempt, not one call.** The attempts of one call share
-  `call_id` and are numbered by `attempt`. A call failed when its highest attempt is an
-  error; an `ERROR` attempt followed by an `ok` one was retried and succeeded.
+- **One `.yaml` file is one attempt.** Attempts share a `call_id`. A call failed only
+  if its highest `attempt` ended in error. An earlier `ERROR` can precede a successful retry.
 - **Header line 1** is that attempt's verdict:
   `# ok|ERROR | feature/label | model | schema | <ms>ms | $<cost>`. `$?` means no cost
   estimate (a failed attempt, an unpriced model, or a stream without usage).
-- **Header line 2** is the start time, then `call=<first 8 of call_id> attempt=<n>`,
-  `repairs=<n>` when it re-asked the model about a rejected answer (a tool turn re-asks on
-  the attempt after the `ERROR` one that holds the rejected arguments), and
-  `cache=hit` when the response cache answered (`source_call_id` names the call whose
-  answer it reused).
-- **The body** lists metadata first and the large values last: `error`,
-  `partial_text` (a truncated, filtered or rejected answer), `response` (the answer as
-  data), `prompt` (the caller's prompt) and `requests` (every request sent, in order).
-  A request with `repair: true` re-asks the model: its messages quote the rejected answer
-  and the errors it was rejected for.
+- **Header line 2** gives start time, `call=<first 8 of call_id> attempt=<n>`,
+  `repairs=<n>` for re-asks (tool retries count on the attempt after the rejection)
+  and `cache=hit` for a cached answer (`source_call_id` identifies its original call).
+- **The body** lists metadata, then `error`, `partial_text` (truncated, filtered or
+  rejected answer), `response` (answer as data), `prompt` and `requests` in order.
+  A `repair: true` request quotes the rejected answer and validation errors.
 - **A missing key** means the file predates that key, not that the value was null.
-- **`index.jsonl`** has one line per record with a subset of its keys; lines can outlive
-  the files retention deleted. A file name ends in 8 random hex digits, not the call id.
-  `run_id` is null unless the application set one (`run_scope`, `set_run_id`, `LLMKIT_RUN_ID`).
+- **`index.jsonl`** rotates after a day with age retention or independently by size.
+  Only timestamped generations may exist after rotation. Lines can outlive their YAML.
+  Each record's filename ends in 8 random hex digits. `run_id` is null unless set via
+  `run_scope`, `set_run_id` or `LLMKIT_RUN_ID`.
 
-Recipes: `head -qn1 *.yaml` (verdicts), `grep -l '^# ERROR' *.yaml` (failed attempts),
-`grep -l 'repairs=' *.yaml` (repaired answers), and the failed calls:
-`jq -s 'group_by(.call_id)[] | max_by(.attempt) | select(.error) | .file' index.jsonl`
+Use `head -qn1 *.yaml` for verdicts, `grep -l '^# ERROR' *.yaml` for failed attempts,
+`grep -l 'repairs=' *.yaml` for repairs. Find failed calls across generations in Bash:
+```bash
+pattern='^index(-[0-9]{{4}}(-[0-9]{{2}}){{2}}T([0-9]{{2}}-){{3}}[0-9]{{6}})?[.]jsonl$'
+for f in index*.jsonl; do
+  if [[ -f $f && $f =~ $pattern ]]; then cat "$f"; fi
+done | jq -s 'group_by(.call_id)[] | max_by(.attempt) | select(.error) | .file'
+```
 """
 
 #: The longest ``error`` the index line carries, in characters. A longer one
@@ -217,6 +218,45 @@ def _error_type(error: object) -> str | None:
         return None
     head = error.split(":", 1)[0]
     return head if _ERROR_TYPE.fullmatch(head) else None
+
+
+def _index_has_old_call(index: Path, cutoff: float) -> bool:
+    """Completion order can differ from start order. Ignore unusable rows individually."""
+    with index.open("rb") as lines:
+        for line in lines:
+            try:
+                row = cast("object", json.loads(line.decode("utf-8")))
+                if not isinstance(row, dict):
+                    continue
+                value = cast("dict[str, object]", row).get("timestamp")
+                if not isinstance(value, str):
+                    continue
+                started = datetime.fromisoformat(value)
+                if started.tzinfo is not None and started.timestamp() <= cutoff:
+                    return True
+            except (ValueError, OverflowError, RecursionError):
+                continue
+    return False
+
+
+def _rotate_index(index: Path, now: float) -> None:
+    """Reserve a generation before replacing it, even on a coarse clock."""
+    instant = datetime.fromtimestamp(now, UTC)
+    for offset in range(MAX_FILENAME_ATTEMPTS):
+        stamp = (instant + timedelta(microseconds=offset)).strftime(FILENAME_TIMESTAMP_FORMAT)
+        generation = index.with_name(f"index-{stamp}.jsonl")
+        try:
+            with open(generation, "xb", opener=open_private):
+                pass
+        except FileExistsError:
+            continue
+        try:
+            os.replace(index, generation)
+        except OSError:
+            generation.unlink(missing_ok=True)
+            raise
+        return
+    raise FileExistsError("could not reserve a unique log index generation")
 
 
 def _index_error(error: object) -> str | None:
@@ -430,13 +470,14 @@ class LocalYamlLogSink:
     in the per-user folder. An explicit ``log_dir=`` or ``LLMKIT_LOG_DIR`` is
     the caller's choice and never moves.
 
-    By default, the sink attempts to prune per-call YAML files older than
-    ``retention_days`` (``None`` keeps forever), and
-    an ``index.jsonl`` past ``max_index_bytes`` (default 50 MiB; ``None``
-    never rotates) is rotated to a date-stamped sibling that ages out under
-    the same policy. Housekeeping is best effort, at most hourly, after successful
-    writes. Inactive applications or failed deletions can leave old files
-    indefinitely; a fixed deletion deadline requires external cleanup.
+    After appending, at most hourly, rotate the index if any call started
+    at least 24 hours ago or the file exceeds ``max_index_bytes`` (50 MiB).
+    Setting that limit to ``None`` disables size rotation only. Setting
+    ``retention_days=None`` disables both daily rotation and deletion of old
+    records and generations. With regular writes, the oldest entries last
+    roughly one day beyond retention because generations age from their
+    last append. Inactivity, concurrent writers and failed housekeeping
+    can delay removal indefinitely. A fixed deadline requires external cleanup.
     **Pruning removes only file names llmkit generates**: per-call
     ``{timestamp}_{feature}_{label}_{uuid8}.yaml`` records, rotated
     ``index-{timestamp}.jsonl`` generations, and a stale hidden
@@ -509,8 +550,8 @@ class LocalYamlLogSink:
                 "unlimited": the prune cutoff would be *now*, so the first
                 write deletes every log in the directory — including the file
                 that write just produced, whose path it still returns.
-                ``None`` is the opt-out for both (keep forever / never
-                rotate). Validation lives in the constructor, not the write
+                ``None`` is the opt-out for both (disable age cleanup / disable
+                size rotation). Validation lives in the constructor, not the write
                 path, because a host's configuration mistake should be a loud
                 one-line fix at startup — the write path is best-effort by
                 contract and would degrade this to a warning.
@@ -529,7 +570,7 @@ class LocalYamlLogSink:
         ):
             raise ValueError(
                 "max_index_bytes must be an integer >= 1 or None "
-                + f"(None never rotates index.jsonl), got {max_index_bytes!r}"
+                + f"(None disables size rotation only), got {max_index_bytes!r}"
             )
         # Deliberate runtime guard at a public boundary, like the one in
         # configure_llm_logging: the annotation says Path, but an untyped
@@ -1425,7 +1466,7 @@ class LocalYamlLogSink:
         return None
 
     def _prune(self) -> None:
-        """Apply the retention policy: age out YAMLs, rotate an oversized index.
+        """Apply the retention policy: age out YAMLs, rotate an old or oversized index.
 
         Age pruning covers only names llmkit generates
         (:func:`~llmkit.logging._paths.is_prunable_name`): per-call
@@ -1447,10 +1488,12 @@ class LocalYamlLogSink:
         housekeeping failure, the index keeps every line, and the next pass
         tries again. A file vanishing mid-scan (a concurrent prune, a
         manual cleanup) is skipped, not an error, and so is an index another
-        process rotated between the size check and the rename.
+        process rotated between the rotation check and the rename.
         """
-        if self.retention_days is not None:
-            cutoff = time.time() - self.retention_days * 86400
+        now = time.time()
+        days = self.retention_days
+        if days is not None:
+            cutoff = now - days * 86400
             try:
                 entries = list(self.log_dir.iterdir())
             except OSError:
@@ -1465,18 +1508,15 @@ class LocalYamlLogSink:
                         stale.unlink(missing_ok=True)
                 except OSError:
                     continue
-        if self.max_index_bytes is not None:
-            index = self.log_dir / INDEX_FILENAME
-            try:
-                size = index.stat().st_size
-            except OSError:
+        index = self.log_dir / INDEX_FILENAME
+        with contextlib.suppress(FileNotFoundError):
+            info = index.stat()
+            # A directory here already failed the append. Never scan a pipe or device.
+            if not stat.S_ISREG(info.st_mode):
                 return
-            if size > self.max_index_bytes:
-                stamp = datetime.now(UTC).strftime(FILENAME_TIMESTAMP_FORMAT)
-                # Another process may rotate the index between the stat above
-                # and this rename; then the bound is already enforced.
-                with contextlib.suppress(FileNotFoundError):
-                    os.replace(index, self.log_dir / f"index-{stamp}.jsonl")
+            oversized = self.max_index_bytes is not None and info.st_size > self.max_index_bytes
+            if oversized or (days is not None and _index_has_old_call(index, now - 86400)):
+                _rotate_index(index, now)
 
 
 def implicit_default_sink(log_dir: Path | None = None) -> LocalYamlLogSink:
