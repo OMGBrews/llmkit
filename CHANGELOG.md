@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **An opt-in limit for inline images and files in the log.**
+  `LocalYamlLogSink(max_inline_blob_bytes=n)` writes
+  `data:<media type>;llmkit-elided,bytes=<decoded length>,sha256=<hex>` in
+  place of every string that is wholly a base64 `data:` URL decoding to more
+  than `n` bytes, in `prompt`, `response`, `tool_calls` and each
+  `requests[].messages`. A 1 MB image no longer makes a 2.7 MB record. It is
+  off by default (`None`), runs after `transform`, never changes the record
+  `capture_llm_records()` returns, and rejects `0`, negatives and non-integers
+  with `ValueError`. Malformed and non-base64 `data:` URLs, raw base64 and
+  `data:` URLs inside longer strings are written unchanged. The reader's guide
+  seeded in new log folders describes the marker; folders that already hold a
+  guide keep it.
 - **Request history shows more of what llmkit prepares for LiteLLM.**
   `requests[].settings` now records `parallel_tool_calls`, translated
   `service_tier` or `speed`, and the nested fields

@@ -1055,7 +1055,7 @@ without automatic redaction:
 
 - the prompt as you passed it: system turns, user and assistant turns, tool
   results, and multimodal parts, including inline base64 images and files,
-  verbatim;
+  verbatim unless you set a [blob limit](#limiting-inline-images-and-files-max_inline_blob_bytes);
 - the tool definitions offered and the tool calls returned, with their
   arguments;
 - `requests`, a second copy of the messages as each dispatch sent them,
@@ -1066,10 +1066,12 @@ without automatic redaction:
 
 Because the prompt and `requests` each carry it, an inline image is stored at
 least twice per attempt (three times when a repair re-sends it), so a 1 MB
-image makes a record of about 2.7 MB. Treat the files as sensitive: turn
-logging off or give the sink a [`transform`](#redacting-records-transform)
-that redacts or skips records before sending data you do not want stored.
-See [Security: scope](SECURITY.md#scope).
+image makes a record of about 2.7 MB. `LocalYamlLogSink(max_inline_blob_bytes=...)`
+replaces each large inline image or file with a short marker instead; it is off
+by default (see [Limiting inline images and files](#limiting-inline-images-and-files-max_inline_blob_bytes)).
+Treat the files as sensitive: turn logging off or give the sink a
+[`transform`](#redacting-records-transform) that redacts or skips records
+before sending data you do not want stored. See [Security: scope](SECURITY.md#scope).
 
 `LocalYamlLogSink` (the default) writes **three** things to the log directory:
 
@@ -1349,14 +1351,17 @@ The per-user directory is shared: every process that runs outside a project writ
 
 **The shared-index guarantees are POSIX-only.** On POSIX, processes appending to one `index.jsonl` at the same moment never mix or drop lines, and rotation proceeds while another writer has the index open. Neither holds on Windows, measured on CI with Python 3.13. Four processes writing 240 records at once left the index one line short, with a blank line where the overwritten one had been; every per-call YAML file was still written whole, so the YAML files are the complete record and a reader of the index should skip blank lines. Rotation is refused while another process has the index open: the sink reports it as a housekeeping failure (counted `degraded` in `get_logging_health()`), keeps the index intact and tries again at the next hourly pass. Where the index must be complete on Windows, give each process its own `log_dir`.
 
-What 30 days costs, measured with the test fake: a short call's YAML is about 2.5 to 3.3 KB, a failed attempt about 3 KB and a structured answer that needed one repair about 4.9 KB, plus an `index.jsonl` line of about 0.5 to 0.7 KB. At 1,000 calls a day that is roughly 90 MB of YAML over 30 days, more on a filesystem that allocates 4 KiB per file. Inline images are stored verbatim, at least twice per attempt, so they dominate: a 1 MB image makes a record of about 2.7 MB, and about 4 MB when a repair re-sends it.
+What 30 days costs, measured with the test fake: a short call's YAML is about 2.5 to 3.3 KB, a failed attempt about 3 KB and a structured answer that needed one repair about 4.9 KB, plus an `index.jsonl` line of about 0.5 to 0.7 KB. At 1,000 calls a day that is roughly 90 MB of YAML over 30 days, more on a filesystem that allocates 4 KiB per file. Inline images are stored verbatim by default, at least twice per attempt, so they dominate: a 1 MB image makes a record of about 2.7 MB, and about 4 MB when a repair re-sends it. With `max_inline_blob_bytes` set below the image's size, the same record is a few kilobytes (see [Limiting inline images and files](#limiting-inline-images-and-files-max_inline_blob_bytes)).
 
 ```python
 LocalYamlLogSink(retention_days=None)                     # size rotation only, keep every file
 LocalYamlLogSink(retention_days=7, max_index_bytes=None)  # daily rotation, seven-day retention
 LocalYamlLogSink(retention_days=None, max_index_bytes=None)  # no housekeeping
 LocalYamlLogSink(retention_days=0)                     # ValueError — see below
+LocalYamlLogSink(max_inline_blob_bytes=64 * 1024)      # also elide inline files over 64 KiB
 ```
+
+`max_inline_blob_bytes` is not a growth bound like the other two: it changes what a record holds, so it is fixed at construction and has no attribute to assign later.
 
 **Pruning deletes only file names llmkit generates.** A file in `log_dir` is aged out only when its whole name has one of the shapes the sink writes: a per-call record, `{timestamp}_{feature}_{label}_{uuid8}.yaml`; a rotated index generation, `index-{timestamp}.jsonl`; or the hidden `.{record}.part` temporary file a record is written under before it is published under its `*.yaml` name, so that a write cut short (a killed process, an interrupted exit) leaves a `.part` file rather than a truncated `*.yaml` that `head -1` would read as `# ok`. The timestamp is the 26-character `2026-06-01T12-00-00-000000` form. Any other file there — a project's `docker-compose.yaml`, an `index-notes.jsonl`, your own cross-reference `trace_*.yaml` — is never pruned, whatever its age, so if you keep files beside the logs, their cleanup is yours. Matching is by name, not by a record of what the sink wrote: a foreign file whose entire name has the generated shape is indistinguishable from a record and is pruned like one. Records written before v0.2.0, which had no `_{uuid8}` suffix, are not matched either. The sink rotates the active index before its lines can age out and always keeps the reader's guide, `README.md`.
 
@@ -1425,7 +1430,7 @@ def redact(record: LLMCallRecord) -> LLMCallRecord | None:
 configure_llm_logging(LocalYamlLogSink(transform=redact))
 ```
 
-The transform is part of the sink, so it applies to every write through it: managed calls, `write_llm_log()` and `capture.record_call()`, and the sink's own write methods. The file name, summary header, YAML body and `index.jsonl` line all come from the record it returns. Because it is a sink you configure in code, `LLMKIT_LOG` no longer turns it off. Logging health keeps counting it as `builtin`, and `capture_llm_log_paths()` keeps returning the written paths.
+The transform is part of the sink, so it applies to every write through it: managed calls, `write_llm_log()` and `capture.record_call()`, and the sink's own write methods. The file name, summary header, YAML body and `index.jsonl` line all come from the record it returns, and a [blob limit](#limiting-inline-images-and-files-max_inline_blob_bytes) applies after it, to that record. Because it is a sink you configure in code, `LLMKIT_LOG` no longer turns it off. Logging health keeps counting it as `builtin`, and `capture_llm_log_paths()` keeps returning the written paths.
 
 - **What callers see.** `capture_llm_records()` returns the original, unredacted record.
 - **A skip.** Returning `None` writes no file and no index line, returns no path, and counts in `get_logging_health().skipped`, nowhere else. Nothing is logged.
@@ -1434,6 +1439,30 @@ The transform is part of the sink, so it applies to every write through it: mana
 - **Constraints.** The transform must be synchronous; a non-callable or an `async` function is rejected with `TypeError` at construction. It runs on the thread doing the write, the delivery worker for a managed call, so a slow transform can push a write past the [delivery wait](#capturing-call-records) and leave `capture_llm_log_paths()` without that path.
 
 A sink that wraps `LocalYamlLogSink` to filter records still works, but it is a custom sink: health counts its records as handoffs and captures no paths.
+
+### Limiting inline images and files: `max_inline_blob_bytes`
+
+An inline image or file is a `data:` URL holding the whole file in base64, and a record keeps it verbatim in the prompt and again in each `requests` entry. `LocalYamlLogSink(max_inline_blob_bytes=n)` writes a short marker in place of every such URL whose decoded payload is larger than `n` bytes. It is off by default (`None`), because a record that no longer holds the bytes sent no longer shows exactly what was sent.
+
+```python
+from llmkit import LocalYamlLogSink, configure_llm_logging
+
+configure_llm_logging(LocalYamlLogSink(max_inline_blob_bytes=64 * 1024))
+```
+
+A 1 MB PNG in a user message is then written, in the prompt and in every request, as
+
+```text
+data:image/png;llmkit-elided,bytes=1048576,sha256=<64 lowercase hex digits>
+```
+
+The marker keeps the `data:` prefix and the media type, parameters included, so the content part keeps its shape. `bytes` is the decoded length and `sha256` the hash of the decoded bytes, so you can match a marker to the file it stands for (`sha256sum photo.png`). The reader's guide the sink seeds in a new log folder explains the marker too. A marker is never elided again.
+
+- **What counts.** A string that is, in its entirety, `data:<media type>;base64,<payload>`, whose payload decodes as strict base64 to more than `n` bytes. A payload exactly `n` bytes long is kept.
+- **Where.** `prompt`, `response`, `tool_calls` and the `messages` of each `requests` entry. `error`, `partial_text`, `tools` and `requests[].settings` are written as they are, even when their text quotes a `data:` URL.
+- **What is kept unchanged.** A `data:` URL whose header (the text before the first comma) does not end in `;base64`, that has no comma, or whose payload does not decode as strict base64; one whose `data:` or `;base64` is not lowercase; base64 without a `data:` prefix, such as an `input_audio` part's `data`; and a `data:` URL inside a longer string. These are known gaps, not errors: the write never fails because of them.
+- **Order.** A `transform` runs first and sees the original record; the limit then applies to the record it returns. Neither changes what `capture_llm_records()` returns, which keeps the original bytes.
+- **Validation.** `n` must be a positive non-bool integer; `0`, negatives, floats and booleans raise `ValueError` at construction. It is fixed there, with no attribute to change later.
 
 ### Write your own `LogSink`
 

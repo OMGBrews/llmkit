@@ -33,7 +33,11 @@ network service. The most security-relevant surfaces are:
   per-dispatch `requests` copy of the messages sent (including rejected
   answers that repairs send back), the answer, `partial_text`, and error text,
   which can quote what the provider sent. An inline image is stored at least
-  twice per attempt, so images multiply file size. Treat the files as
+  twice per attempt, so images multiply file size, unless the sink is built
+  with [`max_inline_blob_bytes`](README.md#limiting-inline-images-and-files-max_inline_blob_bytes),
+  which writes a marker (media type, decoded size and sha256) in place of
+  each larger base64 `data:` URL in the message fields. The marker's hash
+  still identifies a file whose contents an attacker can guess. Treat the files as
   sensitive. Call `configure_llm_logging(None)`, or set `LLMKIT_LOG=off` in the
   environment, to disable the default sink, give it a
   [`transform`](README.md#redacting-records-transform) that redacts or skips

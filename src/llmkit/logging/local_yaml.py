@@ -32,6 +32,7 @@ import yaml
 
 from llmkit._diagnostics import report
 from llmkit._latch import OnceLatch
+from llmkit.logging._blobs import elide_blobs
 from llmkit.logging._health import FailureStage, WriteOutcome
 from llmkit.logging._paths import (
     FALLBACK_ERRNOS,
@@ -93,20 +94,20 @@ For record format version {format_version}; check each record's `format_version`
 
 - **One `.yaml` file is one attempt.** Attempts share a `call_id`. A call failed only
   if its highest `attempt` ended in error. An earlier `ERROR` can precede a successful retry.
-- **Header line 1** is that attempt's verdict:
-  `# ok|ERROR | feature/label | model | schema | <ms>ms | $<cost>`. `$?` means no cost
-  estimate (a failed attempt, an unpriced model, or a stream without usage).
+- **Header line 1**, the verdict: `# ok|ERROR | feature/label | model | schema | <ms>ms | $<cost>`.
+  `$?` means no cost estimate (a failed attempt, an unpriced model, a stream without usage).
 - **Header line 2** gives start time, `call=<first 8 of call_id> attempt=<n>`,
   `repairs=<n>` for re-asks (tool retries count on the attempt after the rejection)
   and `cache=hit` for a cached answer (`source_call_id` identifies its original call).
 - **The body** lists metadata, then `error`, `partial_text` (truncated, filtered or
   rejected answer), `response` (answer as data), `prompt` and `requests` in order.
   A `repair: true` request quotes the rejected answer and validation errors.
-- **A missing key** means the file predates that key, not that the value was null.
-- **`index.jsonl`** rotates after a day with age retention or independently by size.
-  Only timestamped generations may exist after rotation. Lines can outlive their YAML.
-  Each record's filename ends in 8 random hex digits. `run_id` is null unless set via
-  `run_scope`, `set_run_id` or `LLMKIT_RUN_ID`.
+- **A missing key** means the file predates the key, not that the value was null.
+- **`data:<type>;llmkit-elided,bytes=<n>,sha256=<hex>`** replaced an inline file over the
+  sink's blob limit; `bytes` and `sha256` describe the decoded original.
+- **`index.jsonl`** rotates after a day with age retention, or independently by size; then only
+  timestamped generations may exist. Lines can outlive their YAML. Record filenames end in 8 random
+  hex digits. `run_id` is null unless `run_scope`, `set_run_id` or `LLMKIT_RUN_ID` sets it.
 
 Use `head -qn1 *.yaml` for verdicts, `grep -l '^# ERROR' *.yaml` for failed attempts,
 `grep -l 'repairs=' *.yaml` for repairs. Find failed calls across generations in Bash:
@@ -517,6 +518,19 @@ class LocalYamlLogSink:
     it was raised) but never its message or traceback, which may quote the
     data being redacted. ``feature`` and ``label`` are identifiers, not
     redactable content: failure reports always carry the original values.
+
+    Records hold inline images and files verbatim by default, at least twice
+    per attempt (``prompt`` and each ``requests[].messages``).
+    ``max_inline_blob_bytes`` is the opt-in limit: each string in ``prompt``,
+    ``response``, ``tool_calls`` or a ``requests[].messages`` that is wholly a
+    base64 ``data:`` URL whose decoded payload exceeds that many bytes is
+    written as ``data:<media type>;llmkit-elided,bytes=<n>,sha256=<hex>``,
+    where ``bytes`` and ``sha256`` describe the decoded original. It applies
+    after ``transform``, to the record the hook returns, and it
+    builds a new record: ``capture_llm_records()`` keeps the original bytes.
+    ``error``, ``partial_text``, ``tools`` and ``requests[].settings`` are not
+    walked, and raw base64, a ``data:`` URL inside a longer string and one
+    that is not base64 or does not decode are written unchanged.
     """
 
     def __init__(
@@ -526,6 +540,7 @@ class LocalYamlLogSink:
         retention_days: int | None | _NotPassed = _NOT_PASSED,
         max_index_bytes: int | None = DEFAULT_MAX_INDEX_BYTES,
         transform: Callable[[LLMCallRecord], LLMCallRecord | None] | None = None,
+        max_inline_blob_bytes: int | None = None,
     ) -> None:
         """Configure the sink, validating the growth bounds eagerly.
 
@@ -544,9 +559,15 @@ class LocalYamlLogSink:
         it runs on the thread doing the write, which has no event loop to
         await a coroutine on.
 
+        ``max_inline_blob_bytes`` is fixed here too, with no public
+        attribute: ``None`` (the default) writes inline ``data:`` URLs whole,
+        and a positive integer replaces each one whose decoded payload is
+        larger with a marker (see the class docstring).
+
         Raises:
-            ValueError: if ``retention_days`` or ``max_index_bytes`` is set to
-                anything other than a positive non-bool integer or ``None``. ``0`` is rejected rather than read as
+            ValueError: if ``retention_days``, ``max_index_bytes`` or
+                ``max_inline_blob_bytes`` is set to anything other than a
+                positive non-bool integer or ``None``. ``0`` is rejected rather than read as
                 "unlimited": the prune cutoff would be *now*, so the first
                 write deletes every log in the directory — including the file
                 that write just produced, whose path it still returns.
@@ -571,6 +592,13 @@ class LocalYamlLogSink:
             raise ValueError(
                 "max_index_bytes must be an integer >= 1 or None "
                 + f"(None disables size rotation only), got {max_index_bytes!r}"
+            )
+        if max_inline_blob_bytes is not None and (
+            type(max_inline_blob_bytes) is not int or max_inline_blob_bytes < 1
+        ):
+            raise ValueError(
+                "max_inline_blob_bytes must be an integer >= 1 or None "
+                + f"(None writes inline data: URLs whole), got {max_inline_blob_bytes!r}"
             )
         # Deliberate runtime guard at a public boundary, like the one in
         # configure_llm_logging: the annotation says Path, but an untyped
@@ -639,6 +667,7 @@ class LocalYamlLogSink:
         self._prune_latch: OnceLatch = OnceLatch()
         self._transform: _RecordTransform | None = transform
         self._transform_latch: OnceLatch = OnceLatch()
+        self._max_inline_blob_bytes: int | None = max_inline_blob_bytes
 
     @property
     def retention_days(self) -> int | None:
@@ -1002,6 +1031,11 @@ class LocalYamlLogSink:
         to the record it returns. A skip returns ``skipped=True`` with no
         path; a failed hook returns ``write_error`` at the ``transform``
         stage, and nothing is written in either case.
+
+        With ``max_inline_blob_bytes``, large inline ``data:`` URLs are
+        replaced by markers on a new record after the hook (in the record it
+        returns) and before the file is written. A failure there is an
+        ordinary write failure, reported at the ``write`` stage.
         """
         if self._retention_pending:
             self._resolve_retention()
@@ -1011,6 +1045,8 @@ class LocalYamlLogSink:
                 return transformed
             record = transformed
         try:
+            if self._max_inline_blob_bytes is not None:
+                record = elide_blobs(record, self._max_inline_blob_bytes)
             filepath = self._write_with_fallback(record)
         except Exception as exc:
             # Best-effort by contract: *any* failure (not just the common
