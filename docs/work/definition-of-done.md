@@ -203,6 +203,23 @@ deployments.
 - Whether a PyPI upload route exists outside `publish.yml` is unconfirmed, so the release
   requirements are recorded as procedural.
 
+## Scheduled verification
+
+- **Weekly dependency resolution**
+  - Command: `.github/workflows/ci.yml`
+  - Pass condition: All five operating system and Python cells, floor tests, installed wheel smoke test and links succeed. Require `ci-ok` to confirm four successful upstream jobs.
+  - Schedule: Mondays at 06:00 UTC.
+  - Runs in: GitHub Actions on hosted Linux, macOS and Windows runners.
+  - Conditional on: unconditional
+  - Skip report: No change filter. Inspect pytest output for individual skips. A skipped or cancelled upstream job fails the summary.
+  - Failure report: Check the CI run and individual job logs in Actions. No issue is filed by this workflow.
+  - Evidence type: automated
+  - Evidence state: available
+
+This rechecks changing dependencies even on an unchanged branch. The maintainer
+wrapper separately tests live providers on Mondays at 04:17 UTC. Public CI
+requires no live provider credentials.
+
 ## Wrinkles
 
 - **Plain `uv run pytest` is only half the suite.** Live tests are selected by `--run-live`
@@ -217,3 +234,15 @@ deployments.
 - [`docs/README.md`](../README.md) — what each document under `docs/` is for
 - [`CONTRIBUTING.md`](../../CONTRIBUTING.md) — setup and the contribution workflow
 - [`AGENTS.md`](../../AGENTS.md) — guidance for coding agents
+
+## Local verification evidence
+
+At `8590944ecdb8` the weekly resolution was mentioned without its time,
+skip handling or failure report. Compared the schedule, matrix and
+`ci-ok` success checks against the workflow on Linux. This documentation
+change does not exercise a hosted run or the separate live schedule.
+
+On the working changes both the strict declaration check and
+`python3 scripts/check_doc_links.py` exited 0. All nine tracked Markdown
+files were checked, with no tracked changes during either run. Only
+documentation changed.
