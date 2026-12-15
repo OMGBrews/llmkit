@@ -218,6 +218,34 @@ def _ensure_loop() -> asyncio.AbstractEventLoop:
     return loop
 
 
+def _coroutine_name(coro: object) -> str | None:
+    """Return *coro*'s function name for an error message, or ``None`` if it has none."""
+    name = getattr(coro, "__qualname__", None)
+    return name if isinstance(name, str) and name else None
+
+
+def _wait_expired[T](future: concurrent.futures.Future[T], exc: BaseException) -> bool:
+    """Say whether *exc*, raised by ``future.result(timeout)``, is the wait expiring.
+
+    ``result()`` raises :class:`TimeoutError` both when the wait runs out and when
+    the coroutine itself raised one. The coroutine's exception is the object the
+    settled future holds, so anything else is the expired wait. Only a
+    ``TimeoutError`` qualifies; an interrupt or the call's own error is never
+    reworded.
+    """
+    if not isinstance(exc, TimeoutError):
+        return False
+    if not future.done() or future.cancelled():
+        return True
+    return future.exception() is not exc
+
+
+def _wait_expired_message(name: str | None, timeout: float, outcome: str) -> str:
+    """Name what timed out and after how long, e.g. for a caller logging ``str(exc)``."""
+    source = f" from {name}" if name is not None else ""
+    return f"llmkit run_sync: no result{source} after {timeout:g}s; {outcome}"
+
+
 def _submit_to_loop[T](
     coro: Coroutine[object, object, T],
     *,
@@ -237,8 +265,12 @@ def _submit_to_loop[T](
     On timeout (or any other exception escaping the wait, e.g. a
     :class:`KeyboardInterrupt` landing in the calling thread), the task is asked
     to **cancel** on the loop rather than leaked — cancelling the in-flight
-    provider request too — and the original exception propagates. The call's own
-    result or exception always propagates ahead of any straggler outcome.
+    provider request too — and the exception propagates. An expired wait is
+    re-raised as a :class:`TimeoutError` whose message names the coroutine and
+    the limit, chained to the original; anything else, including a
+    ``TimeoutError`` the coroutine raised itself, propagates unchanged. The
+    call's own result or exception always propagates ahead of any straggler
+    outcome.
 
     Obtaining the loop and submitting to it are made atomic against
     :func:`shutdown` via ``_lock``: a caller that races shutdown retries onto a
@@ -255,6 +287,7 @@ def _submit_to_loop[T](
     bound to a closed loop cannot be resumed on a fresh one.
     """
     ctx = contextvars.copy_context() if context is None else context
+    name = _coroutine_name(coro)
     result: concurrent.futures.Future[T] = concurrent.futures.Future()
     task_box: list[asyncio.Task[T]] = []
 
@@ -326,13 +359,17 @@ def _submit_to_loop[T](
             # retry — _ensure_loop lazily starts a fresh persistent loop.
     try:
         return result.result(timeout)
-    except BaseException:
+    except BaseException as exc:
         # If ``shutdown()`` closed the loop between the submit and here, the task
         # was already cancelled by shutdown's sweep, so suppressing the resulting
         # ``RuntimeError("Event loop is closed")`` loses nothing and stops it from
         # masking the real exception being propagated.
         with contextlib.suppress(RuntimeError):
             _ = target.call_soon_threadsafe(_cancel)
+        if timeout is not None and _wait_expired(result, exc):
+            raise TimeoutError(
+                _wait_expired_message(name, timeout, "the coroutine is being cancelled")
+            ) from exc
         raise
 
 
@@ -472,6 +509,12 @@ def run_sync[T](coro: Coroutine[object, object, T], *, timeout: float | None | U
     ``timeout``, the retry budget and the cache's own ``timeout`` on each store
     read and write, not by a whole-call ceiling.
 
+    An expired wait raises :class:`TimeoutError` with a message naming the
+    coroutine and the limit, such as ``llmkit run_sync: no result from fetch
+    after 600s; the coroutine is being cancelled``, so a caller logging
+    ``str(exc)`` records why. A ``TimeoutError`` raised by the coroutine itself
+    propagates with its own message.
+
     On the persistent-loop path — including reentrant calls from a foreign
     loop — a timeout (or a :class:`KeyboardInterrupt` in the calling thread)
     **cancels** the coroutine on the loop — tearing down the in-flight provider
@@ -482,9 +525,8 @@ def run_sync[T](coro: Coroutine[object, object, T], *, timeout: float | None | U
 
     .. warning::
        On the **loop-on-loop worker-thread fallback** (a coroutine on the
-       persistent loop calling back into sync code), a
-       :class:`concurrent.futures.TimeoutError` only abandons the *wait* — the
-       worker thread keeps executing the coroutine (and its in-flight provider
+       persistent loop calling back into sync code), a timeout only abandons
+       the *wait*, and its message says so — the worker thread keeps executing the coroutine (and its in-flight provider
        request) to completion. A timed-out call on this path therefore leaks one
        thread and one request until they finish on their own — and, because
        fresh-loop workers are serialized, a *subsequent* fallback call waits for
@@ -530,10 +572,21 @@ def run_sync[T](coro: Coroutine[object, object, T], *, timeout: float | None | U
     # frame until the very call it was meant to abandon completed. ``wait=False``
     # lets the error reach the caller at the deadline while the abandoned worker
     # drains on its own, matching the ``.. warning::`` contract above.
+    name = _coroutine_name(coro)
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     future = executor.submit(ctx.run, _drive)
     try:
         return future.result(timeout=wait)
+    except TimeoutError as exc:
+        if wait is not None and _wait_expired(future, exc):
+            # Not cancelled: the worker thread runs the coroutine to completion
+            # (see the ``.. warning::`` above), so the message must not say so.
+            raise TimeoutError(
+                _wait_expired_message(
+                    name, wait, "the wait was abandoned and the coroutine is still running"
+                )
+            ) from exc
+        raise
     finally:
         executor.shutdown(wait=False)
 
