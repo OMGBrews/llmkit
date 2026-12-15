@@ -136,9 +136,8 @@ def test_call_error_propagates() -> None:
 def test_timeout_cancels_the_abandoned_task_on_the_loop() -> None:
     """On timeout, ``run_sync`` cancels the coroutine on the persistent loop.
 
-    The wait is bounded by ``timeout``; past the deadline a
-    :class:`concurrent.futures.TimeoutError` (the builtin ``TimeoutError`` on
-    3.11+) propagates, and — unlike the old fresh-loop worker that leaked a
+    The wait is bounded by ``timeout``; past the deadline a ``TimeoutError``
+    naming the limit propagates, and — unlike the old fresh-loop worker that leaked a
     running coroutine — the task is cancelled *on the loop*, tearing down the
     in-flight work rather than leaking it. A :class:`KeyboardInterrupt` in the
     calling thread takes the same abandon-then-cancel path.
@@ -157,6 +156,89 @@ def test_timeout_cancels_the_abandoned_task_on_the_loop() -> None:
         _ = run_sync(_slow(), timeout=0.1)
 
     assert cancelled.wait(timeout=2.0), "timed-out task was not cancelled on the loop"
+
+
+def test_timeout_message_names_the_coroutine_and_the_limit() -> None:
+    """An expired wait says what timed out, after how long, and that it is cancelled.
+
+    A caller logging ``str(exc)`` used to record an empty string. The error stays
+    a ``TimeoutError`` so ``except TimeoutError`` callers are unaffected, and it
+    chains the bare original.
+    """
+
+    async def _slow_fetch() -> str:
+        await asyncio.sleep(5)
+        return "should never return"
+
+    with pytest.raises(TimeoutError) as info:
+        _ = run_sync(_slow_fetch(), timeout=0.05)
+
+    message = str(info.value)
+    assert "after 0.05s" in message, message
+    assert "_slow_fetch" in message, message
+    assert "cancelled" in message, message
+    assert isinstance(info.value.__cause__, TimeoutError)
+
+
+def test_timeout_message_formats_the_default_limit_as_600s() -> None:
+    """The default limit reads as the documented 600 seconds, not ``600.0``."""
+    message = sync._wait_expired_message(None, sync._DEFAULT_TIMEOUT_SECONDS, "done")
+    assert message == "llmkit run_sync: no result after 600s; done"
+
+
+def test_coroutine_timeout_error_passes_through_unchanged() -> None:
+    """A ``TimeoutError`` the coroutine raises is relayed as is, not reworded."""
+    raised = TimeoutError("upstream gave up")
+
+    async def _gives_up() -> None:
+        raise raised
+
+    with pytest.raises(TimeoutError) as info:
+        _ = run_sync(_gives_up(), timeout=30)
+
+    assert info.value is raised
+    assert str(info.value) == "upstream gave up"
+
+
+def test_loop_on_loop_timeout_message_does_not_claim_cancellation() -> None:
+    """On the worker-thread fallback the message names the limit, not a cancel.
+
+    The fallback cannot cancel the coroutine; the worker runs it to completion.
+    The message has to say the wait was abandoned instead.
+    """
+
+    async def _inner() -> None:
+        await asyncio.sleep(0.5)
+
+    async def _outer() -> str:
+        try:
+            _ = run_sync(_inner(), timeout=0.05)
+        except TimeoutError as exc:
+            return str(exc)
+        return "no timeout"
+
+    message = run_sync(_outer(), timeout=30)
+    assert "after 0.05s" in message, message
+    assert "_inner" in message, message
+    outcome = message.partition("after 0.05s")[2]  # the qualname can say anything
+    assert "still running" in outcome, message
+    assert "cancel" not in outcome, message
+
+
+def test_loop_on_loop_coroutine_timeout_error_passes_through_unchanged() -> None:
+    """On the fallback too, the coroutine's own ``TimeoutError`` keeps its message."""
+
+    async def _inner() -> None:
+        raise TimeoutError("inner deadline")
+
+    async def _outer() -> str:
+        try:
+            run_sync(_inner(), timeout=30)
+        except TimeoutError as exc:
+            return str(exc)
+        return "no timeout"
+
+    assert run_sync(_outer(), timeout=30) == "inner deadline"
 
 
 def test_reentrant_foreign_loop_call_runs_on_the_persistent_loop() -> None:

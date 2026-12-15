@@ -126,6 +126,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A `run_sync` timeout says what timed out.** When a direct `run_sync` wait
+  expired, the `TimeoutError` had no message, so a caller logging `str(exc)`
+  recorded an empty string. It now reads, for example, `llmkit run_sync: no
+  result from fetch after 600s; the coroutine is being cancelled`, or on the
+  loop-on-loop fallback, where the coroutine cannot be cancelled, says the wait
+  was abandoned and the coroutine is still running. The error is still a
+  `TimeoutError`, chained to the original, and a `TimeoutError` raised by the
+  coroutine itself passes through unchanged. The sync call wrappers pass
+  `timeout=None` and never reach this limit.
+
 - **Paid failed attempts record what they cost.** A completion the provider
   truncated (`OutputLimitError`), filtered (`ContentFilterError`) or marked
   failed (`ProviderFailureError`) was still answered and billed, but its record

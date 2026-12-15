@@ -1594,6 +1594,10 @@ of an async flush cancels only its wait.
 numbers up to `threading.TIMEOUT_MAX`, excluding booleans; invalid waits raise
 `ValueError` before submission or teardown. Use `None` for an unbounded sync wait; shutdown still applies the managed logging drain budget.
 `run_sync` closes an unsubmitted coroutine when rejecting its timeout.
+When a `run_sync` wait expires it raises `TimeoutError` with a message naming the
+coroutine and the limit, for example `llmkit run_sync: no result from fetch after
+600s; the coroutine is being cancelled`; a `TimeoutError` the coroutine raises
+itself passes through unchanged.
 
 `llmkit.sync.shutdown()` flushes logging even for async-only applications and
 keeps the delivery worker available for later calls. An explicit smaller shutdown
