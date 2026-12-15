@@ -1081,7 +1081,7 @@ before sending data you do not want stored. See [Security: scope](SECURITY.md#sc
 `LocalYamlLogSink` (the default) writes **three** things to the log directory:
 
 1. **One YAML file per call, laid out verdict-first.** The file opens with a one-line `#` header — `ok`/`ERROR`, feature/label, resolved model, schema, duration, approximate cost — so `head -1 *.yaml` triages a whole run (the second header line carries the timestamp plus `call=<id> attempt=<n>`, so retries of one logical call — including passes of your own `with_retries` loop — are joinable from the file heads alone, then `repairs=<n>` when the attempt re-asked the model about an answer it rejected, and ends `cache=hit` when the [response cache](#response-cache) supplied the attempt's answer). Small metadata is next; the large `partial_text`, `response`, `prompt` and `requests` blobs are last, so the *head* of the file is the whole story for most reads.
-2. **A compact append-only `index.jsonl`** — one JSON line per attempt across the active file and its [rotated generations](#retention-bounded-by-default) (file, timestamp, feature, label, model, provider, schema, run_id, call_id, attempt, cache_hit, duration, queue wait, time to first chunk, cost, error, requested and served service tier, repairs, error type, token counts, process id, transport, and the two format stamps). Cross-call questions — "which calls errored / were slowest / most expensive / the last call for feature X" — are a scan of the index files instead of parsing every YAML.
+2. **A compact append-only `index.jsonl`** — one JSON line per attempt across the active file and its [rotated generations](#retention-bounded-by-default) (file, timestamp, feature, label, model, provider, schema, run_id, call_id, attempt, cache_hit, duration, queue wait, time to first chunk, cost, error, requested and served service tier, repairs, error type, token counts, process id, transport, and the two format stamps), plus a marker line without `file` counting records lost before reaching disk, written with the installation's next successful write (a lower bound; see **Checking for lost records** below). Cross-call questions — "which calls errored / were slowest / most expensive / the last call for feature X" — are a scan of the index files instead of parsing every YAML.
 3. **A short reader's guide, `README.md`**, for an agent or a person opening the folder cold: what one file is, the header's shape, where a rejected answer is, and a few `grep` and `jq` recipes. Its first line is a marker naming the record format it describes. The sink writes it after its first successful write in each folder, and replaces it only when that marker names an older format; a `README.md` without the marker is yours and is never touched. Like the records, it is created owner-only (`0o600` on POSIX).
 
 ```yaml
@@ -1191,6 +1191,15 @@ ships only in an announced breaking release. `llmkit_version` is the installed
 release, not the exact commit of a source checkout. Both open the YAML body; on
 the index line they follow every key that existed before them.
 
+Index lines come in kinds. A line with `file` describes one attempt, and the
+keys above are its keys. A line without `file` is not an attempt: today the one
+such kind is the lost-record marker (see **Checking for lost records** below),
+whose keys are `dropped`, `reason`, `timestamp`, `process_id`,
+`format_version` and `llmkit_version`, in that order, with the same growth
+rules. A reader that pairs index lines with YAML files, or groups them by
+`call_id`, selects the lines that have `file` first, and skips any kind it does
+not know.
+
 Three more keys help a reader without opening the record. `error_type` is the
 exception class at the start of `error` (`null` on a clean attempt), in the
 YAML body and on the index line, so failures can be counted by kind. The index
@@ -1279,7 +1288,7 @@ Whether a served tier arrives depends on the route and the LiteLLM version. Meas
 
 ### Grouping calls by run
 
-`call_id` joins the attempts of one logical call. It cannot tell you which calls belonged to one **run** — an eval sweep, a rehearsal, an incident replay — and neither can the timestamp, because a time window stops discriminating the moment two runs overlap. Set a `run_id` and every record, YAML body and `index.jsonl` line carries it, so one shared log directory stays filterable:
+`call_id` joins the attempts of one logical call. It cannot tell you which calls belonged to one **run** — an eval sweep, a rehearsal, an incident replay — and neither can the timestamp, because a time window stops discriminating the moment two runs overlap. Set a `run_id` and every record carries it, in its YAML body and on its `index.jsonl` line, so one shared log directory stays filterable:
 
 ```bash
 # Use the index_lines function above.
@@ -1438,7 +1447,7 @@ configure_llm_logging(LocalYamlLogSink(transform=redact))
 The transform is part of the sink, so it applies to every write through it: managed calls, `write_llm_log()` and `capture.record_call()`, and the sink's own write methods. The file name, summary header, YAML body and `index.jsonl` line all come from the record it returns, and a [blob limit](#limiting-inline-images-and-files-max_inline_blob_bytes) applies after it, to that record. Because it is a sink you configure in code, `LLMKIT_LOG` no longer turns it off. Logging health keeps counting it as `builtin`, and `capture_llm_log_paths()` keeps returning the written paths.
 
 - **What callers see.** `capture_llm_records()` returns the original, unredacted record.
-- **A skip.** Returning `None` writes no file and no index line, returns no path, and counts in `get_logging_health().skipped`, nowhere else. Nothing is logged.
+- **A skip.** Returning `None` writes no file and no index line, returns no path, and counts in `get_logging_health().skipped`, nowhere else. Nothing is logged, and no [lost-record marker](#write-your-own-logsink) is written for it: a skip is a choice, not a loss.
 - **A failure.** A transform that raises an `Exception`, or returns something that is neither a record nor `None`, writes nothing: the untransformed record never reaches disk. The record counts as `failed` at the `transform` stage. The warning names the exception type and where it was raised, but never its message or traceback, which may quote the data being redacted. The first failure of each exception type warns; repeats are logged at DEBUG until a transform succeeds. `last_failure.error` holds the type name alone.
 - **Identifiers.** A transform can change `feature` and `label`, and the file name, header and index line then use its values. A failed transform has no result, so its warning and `last_failure` name the record by the values the caller passed. Treat both as identifiers and keep sensitive data out of them.
 - **Constraints.** The transform must be synchronous; a non-callable or an `async` function is rejected with `TypeError` at construction. It runs on the thread doing the write, the delivery worker for a managed call, so a slow transform can push a write past the [delivery wait](#capturing-call-records) and leave `capture_llm_log_paths()` without that path.
@@ -1676,6 +1685,20 @@ if not settled and (health.queued or health.in_flight):
 ```
 
 A flush that returns `False` has not lost anything yet: records still `queued` or `in_flight` can be written later, or lost if the process exits first.
+
+**The log folder says when records are missing.** Under the built-in sink, records lost before reaching any write are also counted by reason and written into `index.jsonl` with the installation's next successful write, one marker line per reason, beside the record that write produced:
+
+```json
+{"dropped": 17, "reason": "log delivery queue full", "timestamp": "2026-12-14T09:30:00.123456+00:00", "process_id": "4242-1a2b3c4d", "format_version": 1, "llmkit_version": "0.14.0"}
+```
+
+A marker has no `file` key and carries no prompt, response, request, error text or other record content. `timestamp` is when the marker was written, so retention ages it like a call. The reasons are `log delivery queue full`, `log delivery closed or unavailable`, `log delivery worker stopped`, `exit drain timed out` and `record preparation failed`. Each loss is counted in exactly one marker. List them with the `index_lines` function defined under [The record format is a versioned contract](#the-record-format-is-a-versioned-contract):
+
+```bash
+index_lines | jq -c 'select(.dropped)'
+```
+
+Markers are a lower bound: no marker means no loss was marked, not that none happened. A loss is not marked unless a later write in the same installation succeeds, which may never come after delivery closed or became unavailable, a stopped worker, an exit drain that timed out, or a worker thread that failed to start (each ends managed delivery, so only a later direct `write_llm_log()` or `capture.record_call()` can carry them); after a queue filled by another installation's records; or when the installation's last write failed or was skipped by `transform`. Never marked: losses under a custom sink, which owns no folder, and a process that ends without its exit drain. Write failures and raising sinks are not marked either; they have their own warning and count in `failed`. Compare by reason: the marker lines' `dropped` values sum to `get_logging_health().dropped`, plus `preparation_failed` under `record preparation failed`, for the losses a later write followed. A failed marker write warns once through the index's warning, changes no health counter, and leaves its counts for the next write.
 
 - `sink` is `"disabled"` (logging set to `None`), `"builtin"` (`LocalYamlLogSink`), or `"custom"`.
 - `written` counts records the built-in sink wrote to disk. `degraded` counts those whose index line or retention housekeeping failed afterwards (the YAML file exists, but `index.jsonl` may lack its line), and the first record a default sink wrote in the per-user directory after a [fallback](#where-the-logs-go): its project folder could not hold files, or the current directory was gone.

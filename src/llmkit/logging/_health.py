@@ -173,6 +173,11 @@ class HealthState:
     _last_failure: LoggingFailure | None = None
     _last_success_at: datetime | None = None
     _drop_warned: bool = False
+    # Records lost before a sink write and not yet marked in the log folder,
+    # by reason. Not part of the snapshot: the built-in sink's next successful
+    # write takes it (see take_unmarked_losses) and writes one marker line
+    # per reason.
+    _unmarked_losses: dict[str, int] = field(default_factory=dict[str, int], repr=False)
 
     @staticmethod
     def _failure(
@@ -228,12 +233,19 @@ class HealthState:
         unavailable: int = 0,
         wait_timeouts: int = 0,
         preparation_failed: int = 0,
+        lost_reason: str | None = None,
     ) -> None:
         """Update delivery counters without diagnostics or user callbacks.
 
         Queued includes preparation reservations. Drops never reached the sink;
         expired waits may still succeed later. Preparation failures count as
         failed without formatting arbitrary payloads or exceptions on the caller.
+
+        *lost_reason* names why ``dropped`` and ``preparation_failed`` records
+        were lost; their sum is added to that reason's unmarked count in the
+        same lock acquisition, so a loss is counted and pending marking
+        together or not at all. No I/O happens here: the count waits for the
+        next successful built-in write.
         """
         with self._lock:
             self._queued += queued
@@ -243,6 +255,29 @@ class HealthState:
             self._wait_timeouts += wait_timeouts
             self._preparation_failed += preparation_failed
             self._failed += preparation_failed
+            lost = dropped + preparation_failed
+            if lost and lost_reason is not None:
+                self._unmarked_losses[lost_reason] = (
+                    self._unmarked_losses.get(lost_reason, 0) + lost
+                )
+
+    def take_unmarked_losses(self) -> dict[str, int]:
+        """Atomically take every unmarked loss count, leaving none pending.
+
+        The caller owns the returned counts: it writes them as markers or
+        hands them back with :meth:`restore_unmarked_losses`, so no loss is
+        marked twice and none is forgotten by a failed marker write.
+        """
+        with self._lock:
+            taken = self._unmarked_losses
+            self._unmarked_losses = {}
+            return taken
+
+    def restore_unmarked_losses(self, losses: dict[str, int]) -> None:
+        """Hand back counts a failed marker write did not record."""
+        with self._lock:
+            for reason, count in losses.items():
+                self._unmarked_losses[reason] = self._unmarked_losses.get(reason, 0) + count
 
     def claim_drop_warning(self) -> bool:
         """``True`` exactly once per installation: the first drop's caller warns.

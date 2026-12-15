@@ -8,6 +8,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The log folder says when records were lost before reaching it.** When
+  the built-in `LocalYamlLogSink` is installed, records lost before any write
+  (a full delivery queue, delivery closed or unavailable, a stopped worker, an
+  exit drain that timed out, a failed record preparation) are counted by
+  reason and written to `index.jsonl` with the installation's next successful
+  write: one marker line per reason, with `dropped`, `reason`, `timestamp`,
+  `process_id`, `format_version` and `llmkit_version`, and no `file` key and
+  no record content. Markers are a lower bound; the README lists the losses
+  no later write can carry. The format contract now says index lines come in
+  kinds and a line without `file` is not an attempt; `format_version` stays
+  `1`. A folder with no losses is unchanged, and `transform` skips still leave
+  no trace. The reader's guide seeded in new log folders describes the marker
+  and filters its failed-calls recipe to lines with `file`; folders that
+  already hold a guide keep it.
 - **An opt-in limit for inline images and files in the log.**
   `LocalYamlLogSink(max_inline_blob_bytes=n)` writes
   `data:<media type>;llmkit-elided,bytes=<decoded length>,sha256=<hex>` in

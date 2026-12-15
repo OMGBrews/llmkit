@@ -200,22 +200,42 @@ async def settle() -> LoggingHealth:
     return health
 
 
+#: The lost-record marker line's keys, in ``write_drop_markers`` order.
+MARKER_KEYS = ("dropped", "reason", "timestamp", "process_id", "format_version", "llmkit_version")
+
+
+def _index_lines(log_dir: Path) -> list[dict[str, object]]:
+    index_path = log_dir / INDEX_FILENAME
+    if not index_path.exists():
+        return []
+    return [
+        cast("dict[str, object]", json.loads(line))
+        for line in index_path.read_text(encoding="utf-8").splitlines()
+    ]
+
+
+def read_markers(log_dir: Path) -> list[dict[str, object]]:
+    """The lost-record marker lines in *log_dir*'s ``index.jsonl``, in order.
+
+    A marker is the index line kind without ``file``; each one is asserted to
+    carry exactly the marker keys, in order.
+    """
+    markers = [line for line in _index_lines(log_dir) if "file" not in line]
+    for marker in markers:
+        assert tuple(marker) == MARKER_KEYS, marker
+    return markers
+
+
 def read_disk(log_dir: Path) -> list[DiskRecord]:
     """Every YAML record in *log_dir* paired with its ``index.jsonl`` line.
 
     Asserts the pairing is one to one: every file has exactly one index line
-    and every index line names a file that exists.
+    and every index line that names a file names one that exists. Lost-record
+    markers, the lines without ``file``, are not attempts and are left to
+    :func:`read_markers`.
     """
     files = sorted(log_dir.glob("*.yaml"))
-    index_path = log_dir / INDEX_FILENAME
-    lines = (
-        [
-            cast("dict[str, object]", json.loads(line))
-            for line in index_path.read_text(encoding="utf-8").splitlines()
-        ]
-        if index_path.exists()
-        else []
-    )
+    lines = [line for line in _index_lines(log_dir) if "file" in line]
     by_file = {cast("str", line["file"]): line for line in lines}
     assert len(by_file) == len(lines), "two index lines name one file"
     assert sorted(by_file) == [path.name for path in files], (sorted(by_file), files)

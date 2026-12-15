@@ -15,6 +15,12 @@ The first record an installation drops (queue full, delivery closed or
 unavailable, the exit drain timing out) emits one WARNING naming
 :func:`~llmkit.logging.get_logging_health`; later drops are only counted. It is
 emitted outside the delivery lock and carries no payload or exception text.
+
+Every loss before a sink write (those drops, a stopped worker, a failed
+preparation) is also added, by reason and under the health lock the counting
+already takes, to the installation's unmarked tally. The registry hands that
+tally to the built-in sink at its next successful write, which turns it into
+marker lines in ``index.jsonl``; nothing on a drop path touches a file.
 """
 
 from __future__ import annotations
@@ -57,6 +63,15 @@ _worker_context: contextvars.ContextVar[bool] = contextvars.ContextVar(
 def worker_origin() -> bool:
     """Includes reentrant work propagated onto the synchronous bridge's loop."""
     return _worker_context.get()
+
+
+# Why a record was lost before a sink write. Each is the drop warning's reason
+# and the ``reason`` of the marker line the built-in sink writes for it.
+_QUEUE_FULL = "log delivery queue full"
+_CLOSED = "log delivery closed or unavailable"
+_WORKER_STOPPED = "log delivery worker stopped"
+_DRAIN_TIMED_OUT = "exit drain timed out"
+_PREPARATION_FAILED = "record preparation failed"
 
 
 def _warn_dropped(healths: list[HealthState], reason: str) -> None:
@@ -165,11 +180,11 @@ class _Delivery:
         with self.condition:
             freeze_delivery_policy()
             if self.closed or self.unavailable:
-                health.delivery(dropped=1, unavailable=1)
-                dropped = "log delivery closed or unavailable"
+                dropped = _CLOSED
+                health.delivery(dropped=1, unavailable=1, lost_reason=dropped)
             elif len(self.queue) + self.reservations >= self.policy.queue_capacity:
-                health.delivery(dropped=1)
-                dropped = "log delivery queue full"
+                dropped = _QUEUE_FULL
+                health.delivery(dropped=1, lost_reason=dropped)
             else:
                 self.reservations += 1
                 health.delivery(queued=1)
@@ -182,19 +197,19 @@ class _Delivery:
         except BaseException:
             with self.condition:
                 self.reservations -= 1
-                health.delivery(queued=-1, preparation_failed=1)
+                health.delivery(queued=-1, preparation_failed=1, lost_reason=_PREPARATION_FAILED)
             return None
         late_drop = False
         receipt: Receipt | None = None
         with self.condition:
             self.reservations -= 1
             if self.closed or self.unavailable:
-                health.delivery(queued=-1, dropped=1, unavailable=1)
+                health.delivery(queued=-1, dropped=1, unavailable=1, lost_reason=_CLOSED)
                 late_drop = True
             else:
                 receipt = self._publish(payload, installed, context, health)
         if late_drop:
-            _warn_dropped([health], "log delivery closed or unavailable")
+            _warn_dropped([health], _CLOSED)
             return None
         return receipt
 
@@ -214,7 +229,7 @@ class _Delivery:
                 self.thread.start()
             except BaseException:
                 self.unavailable = True
-                health.delivery(queued=-1, preparation_failed=1)
+                health.delivery(queued=-1, preparation_failed=1, lost_reason=_PREPARATION_FAILED)
                 return None
         receipt = Receipt(
             health=health,
@@ -235,17 +250,17 @@ class _Delivery:
         self.pending.remove(job.sequence)
         self.condition.notify_all()
 
-    def _discard(self) -> list[HealthState]:
+    def _discard(self, reason: str) -> list[HealthState]:
         """Drop every queued job; return each installation that lost one.
 
-        Caller holds the condition, and warns with :func:`_warn_dropped` once
-        it is released.
+        Caller holds the condition, and warns with :func:`_warn_dropped`, with
+        the same *reason*, once it is released.
         """
         losers: list[HealthState] = []
         while self.queue:
             job = self.queue.popleft()
             health = job.installed.health
-            health.delivery(queued=-1, dropped=1, unavailable=1)
+            health.delivery(queued=-1, dropped=1, unavailable=1, lost_reason=reason)
             if not any(health is seen for seen in losers):
                 losers.append(health)
             self._settle(job)
@@ -278,12 +293,12 @@ class _Delivery:
                     self._settle(job, path)
                     if terminated:
                         self.unavailable = True
-                        discarded = self._discard()
+                        discarded = self._discard(_WORKER_STOPPED)
             if terminated:
                 # The worker is exiting: like the failure above, nothing a
                 # host handler raises here may escape it.
                 with contextlib.suppress(BaseException):
-                    _warn_dropped(discarded, "log delivery worker stopped")
+                    _warn_dropped(discarded, _WORKER_STOPPED)
                 return
             del job  # Do not retain the last payload/context while the worker is idle.
 
@@ -307,12 +322,12 @@ class _Delivery:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if terminal:
-                        discarded = self._discard()
+                        discarded = self._discard(_DRAIN_TIMED_OUT)
                     break
                 _ = self.condition.wait(min(remaining, threading.TIMEOUT_MAX))
             else:
                 return True
-        _warn_dropped(discarded, "exit drain timed out")
+        _warn_dropped(discarded, _DRAIN_TIMED_OUT)
         return False
 
 
