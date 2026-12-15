@@ -118,6 +118,18 @@ def test_the_guide_is_short() -> None:
     assert not [line for line in text.splitlines() if re.match(r"\d+\. ", line)]
 
 
+def test_the_guide_names_the_questions_key_last_in_the_body() -> None:
+    """A decision record's probabilities are unreadable without its questions.
+
+    The guide's body order ends with ``questions``, as the YAML writer does.
+    """
+    from llmkit.logging import local_yaml
+
+    text = " ".join(local_yaml._GUIDE_TEXT.format(format_version=RECORD_FORMAT_VERSION).split())
+    order = re.search(r"`prompt`, `requests` and `questions`[^.]* in order\.", text)
+    assert order is not None, "the guide's body order does not end with `questions`"
+
+
 # 2. When it is rewritten.
 
 

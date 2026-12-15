@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -27,10 +27,11 @@ from pydantic import BaseModel
 
 from llmkit._types import ChatMessage, ReasoningEffort
 from llmkit._types import WireUsage as WireUsage
+from llmkit.decisions import DecisionAnswer, DecisionQuestion
 from llmkit.logging.record import RequestSnapshot
 from llmkit.tools import ToolChoice, ToolDefinition
 
-CallKind = Literal["structured", "text", "tool", "text_stream", "tool_stream"]
+CallKind = Literal["structured", "text", "tool", "text_stream", "tool_stream", "decision"]
 
 
 @dataclass(frozen=True)
@@ -182,12 +183,58 @@ class WireRequest:
     requests: list[RequestSnapshot] | None = None
 
 
+@dataclass(frozen=True)
+class DecisionContext:
+    """Who is asking, and what, on one decision round trip.
+
+    The decision counterpart of :class:`CallContext`, and like it never sent
+    to LiteLLM and free of credentials. ``questions`` maps each question's
+    name to the question, in the caller's order; ``model`` is the
+    provider-routed id.
+    """
+
+    input: str
+    questions: Mapping[str, DecisionQuestion]
+    model: str
+    provider: str
+    timeout: float | None = None
+    feature: str | None = None
+    label: str | None = None
+    call_id: str | None = None
+    attempt: int | None = None
+    kind: CallKind = "decision"
+
+
+@dataclass(frozen=True)
+class WireRefusal:
+    """A question the provider did not answer, as LiteLLM's refusal answer reports it."""
+
+
+@dataclass(frozen=True)
+class WireDecision:
+    """One decision response.
+
+    ``answers`` holds an entry for every question asked, keyed by name in the
+    request's order: an answer, or a :class:`WireRefusal`.
+    """
+
+    answers: Mapping[str, DecisionAnswer | WireRefusal]
+    usage: WireUsage = field(default_factory=WireUsage)
+    cost: float | None = None
+
+
 class TransportDouble(Protocol):
     """A stand-in for the provider round trip, installed by :mod:`llmkit.testing`.
 
     The transports consult it inside the rate-limiter slot, so whatever it
     returns or raises passes through the same limiter outcome, circuit breaker
     and retry handling as a real provider's answer.
+
+    A double may also answer decision calls through an optional
+    ``async def decide(self, call: DecisionContext) -> WireDecision`` method.
+    It is not part of this protocol, so a double written before decision
+    calls existed still satisfies it; a decision call made while a double
+    without ``decide`` is installed fails with a ``TypeError`` naming it.
     """
 
     async def respond(self, call: CallContext) -> WireResponse:

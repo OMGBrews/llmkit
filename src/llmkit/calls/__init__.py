@@ -30,10 +30,14 @@ The families:
 * :mod:`~llmkit.calls.tool` — one tool-enabled turn;
 * :mod:`~llmkit.calls.tool_stream` — one tool-enabled turn, streamed: text
   deltas, then the same completed result;
+* :mod:`~llmkit.calls.decision` — closed questions answered with
+  probabilities by a decision model, the one family that is not a chat
+  completion (no response cache, through ``litellm.adecisions``);
 * ``_shared`` — what every family does once per call, so the next one added
   does not become another copy.
 """
 
+from llmkit.calls.decision import decision_llm_call, decision_llm_call_sync
 from llmkit.calls.stream import (
     STREAM_ABANDONED_ERROR,
     text_llm_call_stream,
@@ -46,6 +50,8 @@ from llmkit.calls.tool_stream import tool_llm_call_stream, tool_llm_call_stream_
 
 __all__ = [
     "STREAM_ABANDONED_ERROR",
+    "decision_llm_call",
+    "decision_llm_call_sync",
     "structured_llm_call",
     "structured_llm_call_sync",
     "text_llm_call",

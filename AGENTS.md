@@ -9,28 +9,34 @@ read it before changing library files.
 ## What this is
 
 `llmkit` — a thin, opinionated, local-first structured-output and logging
-layer over LiteLLM. Published to PyPI as **`omg-llmkit`**; the import name is
-`llmkit`. The library owns call ergonomics, structured-output mode pinning,
-rate limiting, and logging; it is deliberately **not** a gateway and does not
-reimplement transport. Design promises: [PRINCIPLES.md](PRINCIPLES.md).
+layer over LiteLLM, with one call that is not a chat completion: a decision
+call that asks closed questions and returns each answer's probabilities.
+Published to PyPI as **`omg-llmkit`**; the import name is `llmkit`. The
+library owns call ergonomics, structured-output mode pinning, rate limiting,
+and logging; it is deliberately **not** a gateway and does not reimplement
+transport. Design promises: [PRINCIPLES.md](PRINCIPLES.md).
 
 Layout: `src/llmkit/` is the package; `tests/` is the offline suite;
 `tests/integration/` is the live half (see below before touching it).
 
 Inside the package, the six subpackages are where the substance lives and each
 one's `__init__.py` docstring names its own modules: `calls/` (the public call
-surface, one module per family), `providers/` (one per vendor behind a single
-dispatch), `rate_limiting/`, `logging/`, `cache/` (the response-cache seam) and
-`json_schema/`. The rest are single modules: `retry`, `exceptions`, `options`,
-`capture`, `run_scope`, `sync`, `tools`, `testing` (the public fake transport
-downstream projects test with), `_types`, `_latch` (the warn-once latch the log
-sinks and the cache share), `_messages` (the litellm-free request pieces the
-transport and the cache key both use), `_transport` (llmkit's own request,
-response and stream-chunk types, and the slot `testing` installs a fake in),
-and `_litellm` (the only place that *calls* LiteLLM — two other modules touch it
-narrowly: `exceptions` resolves litellm's 503 class lazily, and the Anthropic
-provider reads one capability helper). Start from the subpackage `__init__` when you need the
-design rationale — that is where it is kept.
+surface, one module per family: five chat families and `decision`, whose
+transport is `litellm.adecisions` rather than a chat completion),
+`providers/` (one per vendor behind a single dispatch), `rate_limiting/`,
+`logging/`, `cache/` (the response-cache seam) and `json_schema/`. The rest
+are single modules: `retry`, `exceptions`, `options`, `decisions` (the
+decision call's question, answer and result types and
+`DecisionRefusedError`), `capture`, `run_scope`, `sync`, `tools`, `testing`
+(the public fake transport downstream projects test with), `_types`, `_latch`
+(the warn-once latch the log sinks and the cache share), `_messages` (the
+litellm-free request pieces the transport and the cache key both use),
+`_transport` (llmkit's own request, response and stream-chunk types, and the
+slot `testing` installs a fake in), and `_litellm` (the only place that
+*calls* LiteLLM — two other modules touch it narrowly: `exceptions` resolves
+litellm's 503 class lazily, and the Anthropic provider reads one capability
+helper). Start from the subpackage `__init__` when you need the design
+rationale — that is where it is kept.
 
 Provider-error normalization belongs at `_litellm`'s buffered and streaming
 boundaries. The public owned errors and custom-policy compatibility contract

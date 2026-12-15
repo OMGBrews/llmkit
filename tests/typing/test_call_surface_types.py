@@ -17,23 +17,37 @@ negative a self-enforcing assertion that the shape is still rejected.
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Generator, Mapping
 from typing import assert_type
 
 from pydantic import BaseModel
 
 import llmkit
+import llmkit.testing
 from llmkit import (
     UNSET,
+    ChoiceAnswer,
+    ChoiceOption,
+    ChoiceQuestion,
+    DecisionAnswer,
+    DecisionQuestion,
+    DecisionResult,
     LLMCallOptions,
     Message,
+    PredicateAnswer,
+    PredicateQuestion,
     Provider,
     ReasoningEffort,
+    ScoreAnswer,
+    ScoreLevel,
+    ScoreQuestion,
     TextDeltaEvent,
     ToolCallResult,
     ToolComposeResult,
     ToolDefinition,
     Unset,
+    decision_llm_call,
+    decision_llm_call_sync,
     structured_llm_call,
     structured_llm_call_sync,
     text_llm_call,
@@ -45,6 +59,8 @@ from llmkit import (
     tool_llm_call_stream_sync,
     tool_llm_call_sync,
 )
+from llmkit.providers import GoogleProvider
+from llmkit.testing import DecisionReply, DecisionRequest, install
 
 
 class _Out(BaseModel):
@@ -236,6 +252,58 @@ def _typecheck_provider_string_rejected() -> None:
     _ = LLMCallOptions(provider="openai")  # pyright: ignore[reportArgumentType]
 
 
+async def _typecheck_decision_call_types() -> None:
+    # The question mapping takes all three kinds, values typed as the union.
+    questions: dict[str, DecisionQuestion] = {
+        "spam": PredicateQuestion("Is it spam?"),
+        "tone": ChoiceQuestion("Which tone?", [ChoiceOption("calm"), "angry", True]),
+        "risk": ScoreQuestion("How risky?", [ScoreLevel("low"), "high"]),
+    }
+    google = GoogleProvider(api_key="k")
+    result = assert_type(
+        await decision_llm_call("text", questions, feature="t", provider=google), DecisionResult
+    )
+    _ = assert_type(
+        decision_llm_call_sync("text", questions, feature="t", provider=google), DecisionResult
+    )
+    _ = assert_type(result.answers, Mapping[str, DecisionAnswer])
+    answer = result.answers["spam"]
+    if isinstance(answer, PredicateAnswer):
+        _ = assert_type(answer.probability, float)
+    elif isinstance(answer, ChoiceAnswer):
+        _ = assert_type(answer.choice, str | bool)
+        _ = assert_type(answer.confidence, float | None)
+    else:
+        _ = assert_type(answer, ScoreAnswer)
+        _ = assert_type(answer.score, float)
+    # The settings the call honours, directly and through options.
+    for timeout in (None, 1.5, UNSET):
+        _ = await decision_llm_call("text", questions, feature="t", timeout=timeout)
+    _ = await decision_llm_call("text", questions, feature="t", model="gemini-decision-1")
+    _ = await decision_llm_call("text", questions, feature="t", provider=Provider.GOOGLE)
+    _ = await decision_llm_call("text", questions, feature="t", options=LLMCallOptions())
+
+    # A decision fake is typed like the chat fake: a function of the request.
+    def decide(request: DecisionRequest) -> DecisionReply:
+        return DecisionReply({name: PredicateAnswer(0.5) for name in request.questions})
+
+    _ = assert_type(install(decide=decide), llmkit.testing.FakeTransport)
+
+
+def _typecheck_decision_call_rejects_chat_settings() -> None:
+    # The chat-only settings are absent from the signature, so passing one is
+    # a type error; each ignore fails the gate if the keyword is ever added.
+    questions = {"spam": PredicateQuestion("Is it spam?")}
+    _ = decision_llm_call_sync("x", questions, feature="t", temperature=0.0)  # pyright: ignore[reportCallIssue, reportUnknownVariableType]  # the rejected keyword is the point
+    _ = decision_llm_call_sync("x", questions, feature="t", max_tokens=8)  # pyright: ignore[reportCallIssue, reportUnknownVariableType]  # the rejected keyword is the point
+    _ = decision_llm_call_sync("x", questions, feature="t", reasoning_effort="low")  # pyright: ignore[reportCallIssue, reportUnknownVariableType]  # the rejected keyword is the point
+    _ = decision_llm_call_sync("x", questions, feature="t", service_tier="flex")  # pyright: ignore[reportCallIssue, reportUnknownVariableType]  # the rejected keyword is the point
+    _ = decision_llm_call_sync("x", questions, feature="t", cache=False)  # pyright: ignore[reportCallIssue, reportUnknownVariableType]  # the rejected keyword is the point
+    # Questions are a mapping keyed by name, not a list; input is text only.
+    _ = decision_llm_call_sync("x", [PredicateQuestion("Is it spam?")], feature="t")  # pyright: ignore[reportArgumentType]  # a list is not a mapping
+    _ = decision_llm_call_sync([{"role": "user", "content": "x"}], questions, feature="t")  # pyright: ignore[reportArgumentType]  # messages are not text input
+
+
 def test_typecheck_helpers_exist() -> None:
     # Reference the type-check-only helpers so they count as accessed. They are
     # analysed by basedpyright but never executed (they would need a configured
@@ -250,6 +318,8 @@ def test_typecheck_helpers_exist() -> None:
         _typecheck_streaming_tool_lane_rejects_compose,
         _typecheck_provider_member_accepted_on_every_lane,
         _typecheck_provider_string_rejected,
+        _typecheck_decision_call_types,
+        _typecheck_decision_call_rejects_chat_settings,
     ):
         assert callable(helper)
 
@@ -266,3 +336,30 @@ def test_public_types_are_exported_and_message_is_a_dict() -> None:
     message: Message = {"role": "user", "content": "hi"}
     assert message["role"] == "user"
     assert message["content"] == "hi"
+
+
+def test_the_decision_surface_is_exported() -> None:
+    decision_names = {
+        "decision_llm_call",
+        "decision_llm_call_sync",
+        "DecisionQuestion",
+        "PredicateQuestion",
+        "ChoiceQuestion",
+        "ChoiceOption",
+        "ScoreQuestion",
+        "ScoreLevel",
+        "DecisionAnswer",
+        "PredicateAnswer",
+        "ChoiceAnswer",
+        "ChoiceProbability",
+        "ScoreAnswer",
+        "ScoreProbability",
+        "DecisionResult",
+        "DecisionRefusedError",
+        "DecisionRouteUnsupportedError",
+    }
+    assert decision_names <= set(llmkit.__all__)
+    for name in decision_names:
+        assert getattr(llmkit, name) is not None, name
+    testing_names = {"DecisionFake", "DecisionReply", "DecisionRequest", "REFUSED"}
+    assert testing_names <= set(llmkit.testing.__all__)

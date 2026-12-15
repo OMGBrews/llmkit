@@ -13,6 +13,10 @@ The records are part of the contract: a cut attempt records a
 and a cancelled buffered attempt records ``CancelledError`` rather than
 reading as a success that returned nothing.
 
+The decision call (:func:`~llmkit.decision_llm_call`) has one round trip per
+attempt and no stream, so it gets the buffered lanes' rows, answered through
+the fake's ``decide=`` function with ``DecisionReply(delay=...)``.
+
 The structured lane is the one wrinkle, and an existing one: instructor wraps
 every transport error that escapes it in ``InstructorRetryException``, so the
 cut-off ``TimeoutError`` reaches the caller inside that wrapper, as a LiteLLM
@@ -40,6 +44,8 @@ from llmkit import (
     UNSET,
     InMemoryLLMCache,
     LLMCallOptions,
+    PredicateAnswer,
+    PredicateQuestion,
     RetryPolicy,
     ToolDefinition,
     Unset,
@@ -50,9 +56,16 @@ from llmkit import (
 from llmkit.calls import STREAM_ABANDONED_ERROR
 from llmkit.exceptions import underlying_provider_error
 from llmkit.logging import LLMCallRecord
-from llmkit.providers import OpenAIProvider
+from llmkit.providers import GoogleProvider, OpenAIProvider
 from llmkit.sync import run_sync
-from llmkit.testing import FakeToolCall, Reply, TransportRequest, install
+from llmkit.testing import (
+    DecisionReply,
+    DecisionRequest,
+    FakeToolCall,
+    Reply,
+    TransportRequest,
+    install,
+)
 from tests._support import OkSchema
 
 _TOOLS = [ToolDefinition("lookup", "", {"type": "object"})]
@@ -564,3 +577,128 @@ async def test_a_streamed_cache_hit_has_no_time_to_first_chunk() -> None:
     assert [record.cache_hit for record in records] == [False, True]
     assert records[0].first_chunk_ms is not None
     assert records[1].first_chunk_ms is None
+
+
+# --- The decision call --------------------------------------------------------
+
+_DECISION_LANES = ("decision", "decision_sync")
+_QUESTIONS = {"ok": PredicateQuestion("Is it ok?")}
+_YES = PredicateAnswer(probability=0.9)
+
+
+def _decision_reply(*, delay: float = 0.0) -> DecisionReply:
+    return DecisionReply({"ok": _YES}, delay=delay)
+
+
+def _slow_first_decision(request: DecisionRequest) -> DecisionReply:
+    """Stall attempt 1 past every deadline; answer attempt 2 at once."""
+    return _decision_reply(delay=_STALL if request.attempt == 1 else 0.0)
+
+
+async def _decide(
+    lane: str,
+    *,
+    timeout: float | None | Unset = UNSET,
+    retry: RetryPolicy | Unset = UNSET,
+    options: LLMCallOptions | None = None,
+) -> object:
+    """Call the decision *lane* on Google AI Studio, the one route it serves.
+
+    The sync form is called inside the running loop, a foreign loop to it, as
+    the sync stream lanes above are.
+    """
+    provider = GoogleProvider(api_key="k")
+    if lane == "decision":
+        result = await calls.decision_llm_call(
+            "hi",
+            _QUESTIONS,
+            feature="deadline",
+            provider=provider,
+            timeout=timeout,
+            retry=retry,
+            options=options,
+        )
+    else:
+        result = calls.decision_llm_call_sync(
+            "hi",
+            _QUESTIONS,
+            feature="deadline",
+            provider=provider,
+            timeout=timeout,
+            retry=retry,
+            options=options,
+        )
+    return result.answers["ok"]
+
+
+@pytest.mark.parametrize("lane", _DECISION_LANES)
+async def test_a_decision_attempt_past_its_timeout_is_cut_off_and_raised(lane: str) -> None:
+    with install(decide=lambda _r: _decision_reply(delay=_STALL)) as installed:
+        started = time.monotonic()
+        with capture_llm_records() as records, pytest.raises(TimeoutError) as caught:
+            _ = await _decide(lane, timeout=_DEADLINE, retry=NO_RETRY)
+        elapsed = time.monotonic() - started
+    assert _timed_out(caught.value)
+    assert elapsed < _STALL / 2, "the call waited for the reply instead of its deadline"
+    assert len(installed.decision_requests) == 1
+    assert [_cut(record) for record in records] == [True]
+    assert cast("object", records[0].response) is None
+
+
+@pytest.mark.parametrize("lane", _DECISION_LANES)
+async def test_the_default_policy_retries_a_cut_decision_attempt(lane: str) -> None:
+    with install(decide=_slow_first_decision) as installed, capture_llm_records() as records:
+        answer = await _decide(lane, timeout=_DEADLINE)
+    assert answer == _YES
+    assert [r.attempt for r in installed.decision_requests] == [1, 2]
+    assert len({r.call_id for r in installed.decision_requests}) == 1
+    assert [_cut(record) for record in records] == [True, False]
+    assert records[1].error is None
+
+
+@pytest.mark.parametrize("lane", _DECISION_LANES)
+async def test_no_timeout_sets_no_deadline_on_a_decision_call(lane: str) -> None:
+    with install(decide=lambda _r: _decision_reply(delay=0.2)):
+        assert await _decide(lane, retry=NO_RETRY) == _YES
+        assert await _decide(lane, timeout=None, retry=NO_RETRY) == _YES
+
+
+async def test_options_timeout_is_enforced_on_a_decision_call() -> None:
+    with (
+        install(decide=lambda _r: _decision_reply(delay=_STALL)),
+        pytest.raises(TimeoutError) as caught,
+    ):
+        _ = await _decide("decision", options=LLMCallOptions(timeout=_DEADLINE), retry=NO_RETRY)
+    assert _timed_out(caught.value)
+
+
+async def test_a_cancelled_decision_attempt_is_recorded_as_cancelled() -> None:
+    with (
+        install(decide=lambda _r: _decision_reply(delay=_STALL)),
+        capture_llm_records() as records,
+    ):
+        task = asyncio.create_task(_decide("decision", retry=NO_RETRY))
+        await asyncio.sleep(0.05)
+        _ = task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert len(records) == 1
+    assert records[0].error == "CancelledError"
+    assert cast("object", records[0].response) is None
+
+
+async def test_a_host_timeout_around_a_decision_call_is_recorded() -> None:
+    with (
+        install(decide=lambda _r: _decision_reply(delay=_STALL)),
+        capture_llm_records() as records,
+    ):
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                _ = await _decide("decision", retry=NO_RETRY)
+    assert [record.error for record in records] == ["CancelledError"]
+
+
+async def test_a_decision_record_has_no_time_to_first_chunk() -> None:
+    with install(decide=lambda _r: _decision_reply()), capture_llm_records() as records:
+        assert await _decide("decision", retry=NO_RETRY) == _YES
+    assert [record.first_chunk_ms for record in records] == [None]

@@ -7,7 +7,8 @@ OpenAI, DeepSeek, AWS Bedrock, Cerebras, Moonshot, Alibaba) and local Ollama.
 
 This package provides:
 - The structured / plain-text / tool-calling call functions, buffered and
-  streamed
+  streamed, and a decision call that answers closed questions with
+  probabilities (Google AI Studio only)
 - Provider switching based on a host-supplied config
 - A process-global async rate limiter shared across all calls
 - Default-on transient-error retries with full-jitter backoff (RetryPolicy)
@@ -46,6 +47,8 @@ from llmkit.cache import (
 )
 from llmkit.calls import (
     STREAM_ABANDONED_ERROR,
+    decision_llm_call,
+    decision_llm_call_sync,
     structured_llm_call,
     structured_llm_call_sync,
     text_llm_call,
@@ -61,6 +64,22 @@ from llmkit.capture import (
     capture_llm_log_paths,
     capture_llm_records,
 )
+from llmkit.decisions import (
+    ChoiceAnswer,
+    ChoiceOption,
+    ChoiceProbability,
+    ChoiceQuestion,
+    DecisionAnswer,
+    DecisionQuestion,
+    DecisionRefusedError,
+    DecisionResult,
+    PredicateAnswer,
+    PredicateQuestion,
+    ScoreAnswer,
+    ScoreLevel,
+    ScoreProbability,
+    ScoreQuestion,
+)
 from llmkit.exceptions import (
     LLM_BACKPRESSURE_ERRORS,
     LLM_CONTENT_FILTER_ERRORS,
@@ -72,6 +91,7 @@ from llmkit.exceptions import (
     CircuitOpenError,
     ComposeUnsupportedError,
     ContentFilterError,
+    DecisionRouteUnsupportedError,
     FinishReasonError,
     LLMClientNotConfiguredError,
     LlmkitError,
@@ -238,6 +258,22 @@ __all__ = [
     "tool_llm_call_stream",
     "tool_llm_call_stream_sync",
     "tool_llm_call_sync",
+    # Decision call (closed questions answered with probabilities)
+    "decision_llm_call",
+    "decision_llm_call_sync",
+    "DecisionQuestion",
+    "PredicateQuestion",
+    "ChoiceQuestion",
+    "ChoiceOption",
+    "ScoreQuestion",
+    "ScoreLevel",
+    "DecisionAnswer",
+    "PredicateAnswer",
+    "ChoiceAnswer",
+    "ChoiceProbability",
+    "ScoreAnswer",
+    "ScoreProbability",
+    "DecisionResult",
     "STREAM_ABANDONED_ERROR",
     "capture_llm_log_paths",
     "capture_llm_records",
@@ -282,6 +318,8 @@ __all__ = [
     "ResultValidationError",
     "ComposeUnsupportedError",
     "ContentFilterError",
+    "DecisionRefusedError",
+    "DecisionRouteUnsupportedError",
     "FinishReasonError",
     "ServiceTierUnsupportedError",
     "ServiceUnavailableError",

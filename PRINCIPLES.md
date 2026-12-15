@@ -14,7 +14,7 @@ The line gives every decision one of three shapes: fixed, because it is correctn
 
 ## One function call
 
-Calling an LLM is one function call: pass a prompt, and a Pydantic model when you want structured output, and get a result back. The call is async, and its sync form is the same call: the same arguments, the same promises and the same result, differing only in that it runs synchronously.
+Calling an LLM is one function call: pass a prompt, and a Pydantic model when you want structured output, and get a result back. A decision call is the same shape: pass a text and closed questions about it, and get back each answer's probabilities. The call is async, and its sync form is the same call: the same arguments, the same promises and the same result, differing only in that it runs synchronously.
 
 llmkit holds this principle because everything that makes an LLM call hard to get right is the same for every call, so it belongs behind the function rather than repeated at every call site. The call is async because LLM calls are I/O-bound and usually fanned out. The sync form exists because a codebase that cannot await should not have to give up any of the library's promises to use it, nor take on any the async form does not make.
 
@@ -28,7 +28,7 @@ llmkit holds this principle because a structured answer that is silently wrong i
 
 Switching the provider for a whole program is a config edit, and switching it for one call is one argument on that call, the same as switching the model. Call sites that do not care which vendor answers never name one.
 
-llmkit holds this principle because providers and models change for reasons that have nothing to do with your code: price, availability, data residency, a better model, or a comparison across vendors. The cost of acting on such a reason should match the size of the decision, not the size of the codebase. A switch is only easy if it is also safe: each provider's correctness decisions are llmkit's, so they travel with the switch, changing a vendor cannot silently turn validated answers into empty ones, and anything a route cannot support fails loudly rather than guess.
+llmkit holds this principle because providers and models change for reasons that have nothing to do with your code: price, availability, data residency, a better model, or a comparison across vendors. The cost of acting on such a reason should match the size of the decision, not the size of the codebase. A switch is only easy if it is also safe: each provider's correctness decisions are llmkit's, so they travel with the switch, changing a vendor cannot silently turn validated answers into empty ones, and anything a route cannot support fails loudly rather than guess. Decision calls are the narrow case today: they run on Google AI Studio only, and every other route refuses them before any request.
 
 ## Reliable by default
 

@@ -2,25 +2,38 @@
 
 Each test drives a public call function, sync or async, over a real Ollama
 provider config with a fake installed through :mod:`llmkit.testing` and
-nothing patched: the same setup a downstream project uses.
+nothing patched: the same setup a downstream project uses. The decision call
+serves Google AI Studio only, so its tests pass a per-call
+:class:`~llmkit.providers.GoogleProvider` with a placeholder key, which needs
+no registration, and answer through the fake's ``decide=`` function.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import threading
+from typing import get_args
 
 import pytest
 from pydantic import BaseModel
 
 from llmkit import (
     NO_RETRY,
+    ChoiceAnswer,
+    ChoiceProbability,
+    ChoiceQuestion,
+    DecisionRefusedError,
+    DecisionResult,
     OutputLimitError,
+    PredicateAnswer,
+    PredicateQuestion,
     TextDeltaEvent,
     TokenUsage,
     ToolCallResult,
     ToolDefinition,
     capture_llm_records,
+    decision_llm_call,
+    decision_llm_call_sync,
     structured_llm_call,
     structured_llm_call_sync,
     text_llm_call,
@@ -32,7 +45,17 @@ from llmkit import (
     tool_llm_call_stream_sync,
     tool_llm_call_sync,
 )
-from llmkit.testing import FakeToolCall, Reply, TransportRequest, install
+from llmkit.providers import GoogleProvider
+from llmkit.testing import (
+    REFUSED,
+    CallKind,
+    DecisionReply,
+    DecisionRequest,
+    FakeToolCall,
+    Reply,
+    TransportRequest,
+    install,
+)
 
 
 class Summary(BaseModel):
@@ -294,3 +317,149 @@ def test_a_thread_the_host_starts_reaches_the_fake() -> None:
 async def test_a_fake_must_return_a_reply() -> None:
     with install(lambda _request: "not a reply"), pytest.raises(TypeError, match="Reply"):  # pyright: ignore[reportArgumentType]  # the wrong return is the point
         _ = await text_llm_call("x", feature="f", retry=NO_RETRY)
+
+
+# --- The decision kind ----------------------------------------------------------
+
+GOOGLE = GoogleProvider(api_key="placeholder")
+QUESTIONS = {
+    "spam": PredicateQuestion("Is it spam?"),
+    "tone": ChoiceQuestion("Which tone?", ["calm", "angry"]),
+}
+SPAM = PredicateAnswer(probability=0.97)
+TONE = ChoiceAnswer(
+    choice="calm",
+    probabilities=(ChoiceProbability("calm", 0.6), ChoiceProbability("angry", 0.4)),
+    confidence=0.5,
+)
+
+
+def _decide(_request: DecisionRequest) -> DecisionReply:
+    """A ``decide=`` fake answering both questions, with usage and cost."""
+    return DecisionReply({"spam": SPAM, "tone": TONE}, usage=TokenUsage(9, 0, 9), cost=0.0001)
+
+
+def test_decision_is_a_call_kind() -> None:
+    assert get_args(CallKind) == (
+        "structured",
+        "text",
+        "tool",
+        "text_stream",
+        "tool_stream",
+        "decision",
+    )
+
+
+async def test_decision_async() -> None:
+    with install(decide=_decide) as fake, capture_llm_records() as records:
+        result = await decision_llm_call("buy now", QUESTIONS, feature="triage", provider=GOOGLE)
+    assert result == DecisionResult(
+        answers={"spam": SPAM, "tone": TONE},
+        usage=TokenUsage(9, 0, 9),
+        approximate_cost=0.0001,
+        model="gemini-decision-1",
+    )
+    assert list(result.answers) == ["spam", "tone"]
+    assert [request.kind for request in fake.decision_requests] == ["decision"]
+    assert fake.requests == [], "a decision call never reaches the chat fake"
+    (record,) = records
+    assert record.schema == "decision"
+    assert record.usage == {
+        "prompt_tokens": 9,
+        "completion_tokens": 0,
+        "total_tokens": 9,
+        "cache_write_tokens": None,
+        "cached_read_tokens": None,
+    }
+    assert record.approximate_cost == 0.0001
+
+
+def test_decision_sync() -> None:
+    with install(decide=_decide) as fake:
+        result = decision_llm_call_sync("buy now", QUESTIONS, feature="triage", provider=GOOGLE)
+    assert result.answers == {"spam": SPAM, "tone": TONE}
+    assert [request.kind for request in fake.decision_requests] == ["decision"]
+
+
+async def test_an_async_decide_fake() -> None:
+    async def decide(request: DecisionRequest) -> DecisionReply:
+        return _decide(request)
+
+    async with install(decide=decide):
+        result = await decision_llm_call("x", QUESTIONS, feature="f", provider=GOOGLE)
+    assert result.answers["spam"] == SPAM
+
+
+async def test_decision_request_carries_identity_inputs_and_settings() -> None:
+    with install(decide=_decide) as fake, capture_llm_records() as records:
+        _ = await decision_llm_call(
+            "buy now",
+            QUESTIONS,
+            feature="triage",
+            label="inbox",
+            provider=GOOGLE,
+            timeout=3.0,
+        )
+    (request,) = fake.decision_requests
+    assert request.kind == "decision"
+    assert (request.feature, request.label) == ("triage", "inbox")
+    assert request.call_id == records[0].call_id
+    assert request.attempt == records[0].attempt == 1
+    assert request.input == "buy now"
+    assert dict(request.questions) == QUESTIONS
+    assert list(request.questions) == ["spam", "tone"]
+    assert request.model == "gemini/gemini-decision-1"
+    assert request.provider == "Google AI Studio"
+    assert request.timeout == 3.0
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        request.feature = "other"  # pyright: ignore[reportAttributeAccessIssue]  # proving it is frozen
+
+
+async def test_decision_request_carries_no_credentials() -> None:
+    names = {field.name for field in dataclasses.fields(DecisionRequest)}
+    assert not names & {"api_key", "api_base", "kwargs", "extra_body"}
+
+
+async def test_a_refused_question_raises_with_the_other_answers() -> None:
+    reply = DecisionReply({"spam": SPAM, "tone": REFUSED}, usage=TokenUsage(9, 0, 9), cost=0.0001)
+    with (
+        install(decide=lambda _request: reply) as fake,
+        capture_llm_records() as records,
+        pytest.raises(DecisionRefusedError) as caught,
+    ):
+        _ = await decision_llm_call("x", QUESTIONS, feature="f", provider=GOOGLE)
+    assert caught.value.refused == ("tone",)
+    assert caught.value.answers == {"spam": SPAM}
+    assert len(fake.decision_requests) == 1, "the default policy does not retry a refusal"
+    assert [record.error is not None for record in records] == [True]
+
+
+async def test_a_chat_only_fake_cannot_answer_a_decision_call() -> None:
+    with (
+        install(_answer) as fake,
+        pytest.raises(TypeError, match="decide="),
+    ):
+        _ = await decision_llm_call("x", QUESTIONS, feature="f", provider=GOOGLE, retry=NO_RETRY)
+    assert fake.requests == []
+
+
+async def test_a_decide_only_fake_cannot_answer_a_chat_call() -> None:
+    with install(decide=_decide), pytest.raises(TypeError, match="only a decide= function"):
+        _ = await text_llm_call("x", feature="f", retry=NO_RETRY)
+
+
+async def test_one_fake_answers_both_kinds() -> None:
+    with install(_answer, decide=_decide) as fake:
+        assert await text_llm_call("say hi", feature="greet") == "hello there world"
+        result = await decision_llm_call("x", QUESTIONS, feature="f", provider=GOOGLE)
+    assert result.answers["tone"] == TONE
+    assert [request.kind for request in fake.requests] == ["text"]
+    assert [request.kind for request in fake.decision_requests] == ["decision"]
+
+
+async def test_a_decide_fake_must_return_a_decision_reply() -> None:
+    with (
+        install(decide=lambda _request: "not a reply"),  # pyright: ignore[reportArgumentType]  # the wrong return is the point
+        pytest.raises(TypeError, match="DecisionReply"),
+    ):
+        _ = await decision_llm_call("x", QUESTIONS, feature="f", provider=GOOGLE, retry=NO_RETRY)

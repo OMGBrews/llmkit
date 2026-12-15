@@ -225,3 +225,47 @@ def test_transient_normalization_and_catching_stay_litellm_free() -> None:
             """
         )
     )
+
+
+def test_the_decision_surface_stays_litellm_free_until_a_request() -> None:
+    """The decision types and the decision call's refusals import no LiteLLM.
+
+    The question and answer types are llmkit's own rather than LiteLLM's
+    re-exports so that importing them stays cheap, and a route refused before
+    any request (here a per-call Ollama instance) never reaches the transport.
+    """
+    _run_python(
+        textwrap.dedent(
+            """
+            import sys
+            import llmkit
+            import llmkit.calls.decision
+            import llmkit.decisions
+            from llmkit import (
+                ChoiceQuestion,
+                DecisionRouteUnsupportedError,
+                PredicateAnswer,
+                PredicateQuestion,
+                ScoreQuestion,
+                decision_llm_call_sync,
+            )
+            from llmkit.providers import OllamaProvider
+            from llmkit.testing import REFUSED, DecisionReply
+            questions = {
+                "spam": PredicateQuestion("Is it spam?"),
+                "tone": ChoiceQuestion("Which tone?", ["calm", "angry"]),
+                "risk": ScoreQuestion("How risky?", ["low", "high"]),
+            }
+            _ = DecisionReply({"spam": PredicateAnswer(0.5), "tone": REFUSED})
+            try:
+                decision_llm_call_sync(
+                    "x", questions, feature="x", provider=OllamaProvider(model="m")
+                )
+            except DecisionRouteUnsupportedError:
+                pass
+            else:
+                raise AssertionError("the Ollama route was accepted")
+            assert 'litellm' not in sys.modules
+            """
+        )
+    )
