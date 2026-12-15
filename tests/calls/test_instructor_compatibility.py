@@ -75,8 +75,8 @@ async def test_empty_choice_after_a_paid_repair_stops_and_keeps_both_usage_count
     assert caught.value.errors is None
     assert caught.value.usage is not None
     assert caught.value.usage.counts() == (10, 6, 16)
-    # The cost field remains the last completion's cost, as on other failures.
-    assert caught.value.approximate_cost == 0.002
+    # The cost is the in-call total over both paid sends, as the usage is.
+    assert caught.value.approximate_cost == pytest.approx(0.003)
     [record] = records
     assert record.usage == {
         "prompt_tokens": 10,

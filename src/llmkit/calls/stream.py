@@ -482,6 +482,12 @@ async def _stream_once(
             partial_text = exc.partial_text
             native_finish_reason = exc.native_finish_reason
             usage = token_usage_from_wire(exc.usage)
+        if isinstance(exc, OutputLimitError | FinishReasonError) and (
+            exc.approximate_cost is not None
+        ):
+            # The attempt was paid for. A truncation already delivered its
+            # cost on the end item; never overwrite a held cost with ``None``.
+            approximate_cost = exc.approximate_cost
         raise
     except BaseException as exc:
         # Any other ``BaseException`` (a ``KeyboardInterrupt`` or

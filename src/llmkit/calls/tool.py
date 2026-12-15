@@ -289,6 +289,7 @@ async def tool_llm_call[T: BaseModel](
                 model=(provider or build_provider()).litellm_model(args.model),
                 max_tokens=args.max_tokens,
                 usage=counts,
+                cost=cost,
             )
             try:
                 parsed_calls, invalid_calls = parse_tool_calls(raw_calls, definitions)
@@ -376,7 +377,13 @@ async def tool_llm_call[T: BaseModel](
                 partial_text = exc.partial_text
                 native_finish_reason = exc.native_finish_reason
                 usage = token_usage_from_wire(exc.usage)
-            elif isinstance(exc, StructuredOutputError):
+            if isinstance(exc, OutputLimitError | FinishReasonError) and (
+                exc.approximate_cost is not None
+            ):
+                # The attempt was paid for; a cost already held from the
+                # return tuple is never overwritten with ``None``.
+                cost = exc.approximate_cost
+            if isinstance(exc, StructuredOutputError):
                 # The compose answer that failed validation.
                 partial_text = exc.raw_text
             elif isinstance(exc, ToolArgumentError):

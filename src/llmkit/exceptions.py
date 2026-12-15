@@ -302,9 +302,26 @@ class FinishReasonError(LlmkitError):
     """A provider marked a completion as failed or filtered.
 
     Carries the mapped and native reasons that reached llmkit, the unaccepted
-    partial text, model and reported usage. Text is never included in the
-    exception message. A finish reason is not an HTTP outage signal: these
-    errors deliberately carry no ``status_code``.
+    partial text, model, reported usage and approximate cost. Text is never
+    included in the exception message. A finish reason is not an HTTP outage
+    signal: these errors deliberately carry no ``status_code``.
+
+    The provider answered, so the completion was paid for even though it is
+    not an answer: ``usage`` and ``approximate_cost`` say what it cost.
+
+    Attributes:
+        finish_reason: The mapped (LiteLLM-normalized) finish reason.
+        native_finish_reason: The provider's own finish reason, where delivered.
+        partial_text: The unaccepted text the completion carried, or ``None``.
+            Never put into the message.
+        model: The resolved LiteLLM model string the call ran against.
+        usage: The token counts the provider reported, each ``None`` when not
+            reported. On :func:`~llmkit.structured_llm_call` this is the
+            in-call total across instructor's schema-repair sends, as on
+            :class:`StructuredOutputError`.
+        approximate_cost: LiteLLM's cost estimate (the provider's reported
+            cost where it gives one), in USD, summed over the same sends as
+            ``usage``; ``None`` when no send reported a cost.
     """
 
     def __init__(
@@ -315,6 +332,7 @@ class FinishReasonError(LlmkitError):
         partial_text: str | None,
         model: str,
         usage: WireUsage,
+        approximate_cost: float | None = None,
     ) -> None:
         super().__init__(
             f"completion for model {model!r} ended with "
@@ -325,6 +343,7 @@ class FinishReasonError(LlmkitError):
         self.partial_text: str | None = partial_text
         self.model: str = model
         self.usage: WireUsage = usage
+        self.approximate_cost: float | None = approximate_cost
 
 
 class ProviderFailureError(FinishReasonError):
@@ -451,8 +470,10 @@ class StructuredOutputError(LlmkitError):
             (on the structured lane, instructor's in-call total across its
             repair re-asks; on the compose lane, the final turn's), each
             ``None`` when not reported; ``None`` when none were read.
-        approximate_cost: LiteLLM's cost estimate for the last completion,
-            or ``None`` when unavailable.
+        approximate_cost: LiteLLM's cost estimate, in USD, for the same
+            completions as ``usage`` (on the structured lane, the sum over
+            every in-call repair send that reported one), or ``None`` when
+            none did.
     """
 
     def __init__(
@@ -668,8 +689,7 @@ class OutputLimitDiagnostics:
             include reasoning tokens that never appear in ``partial_text``.
         total_tokens: Prompt plus completion tokens, as reported.
         reasoning_tokens: The reasoning share of ``completion_tokens`` when
-            the provider breaks it out. ``0`` is ambiguous: instructor's usage
-            accumulator writes ``0`` when the provider reported no breakdown.
+            the provider breaks it out.
     """
 
     partial_text: str | None = None
@@ -736,16 +756,24 @@ class OutputLimitError(LlmkitError):
         max_tokens: The cap sent on this call; ``None`` means no cap was set
             (the provider's own ceiling applied).
         completion_tokens: Tokens actually generated before truncation,
-            best-effort from the truncated completion's usage (``None`` when
-            the provider reported none).
+            best-effort from the truncated completion's own usage (``None``
+            when the provider reported none). After a structured in-call
+            repair this is the truncated send's count, not the in-call total.
         diagnostics: The truncated completion's partial text, finish reason
             and token counts as an :class:`OutputLimitDiagnostics`, or
             ``None`` when the error was constructed without them. Any field
             inside may itself be ``None`` when the completion did not report
-            it. The partial text is never put into the message.
+            it. The counts describe the truncated send alone. The partial
+            text is never put into the message.
         usage: Complete normalized usage, including aggregate cache counts,
-            when received from the transport. ``None`` for errors constructed
+            when received from the transport. On
+            :func:`~llmkit.structured_llm_call` it is the in-call total across
+            instructor's schema-repair sends. ``None`` for errors constructed
             without usage; diagnostics retain their existing shape.
+        approximate_cost: LiteLLM's cost estimate (the provider's reported
+            cost where it gives one), in USD, for the same sends as ``usage``;
+            ``None`` when no send reported a cost. A truncated completion was
+            still paid for.
     """
 
     def __init__(
@@ -757,11 +785,17 @@ class OutputLimitError(LlmkitError):
         diagnostics: OutputLimitDiagnostics | None = None,
         native_finish_reason: str | None = None,
         usage: WireUsage | None = None,
+        approximate_cost: float | None = None,
     ) -> None:
         cap = "provider ceiling" if max_tokens is None else f"max_tokens={max_tokens}"
+        generated = (
+            "generated token count not reported"
+            if completion_tokens is None
+            else f"generated {completion_tokens} tokens"
+        )
         super().__init__(
             f"completion for model {model!r} truncated by the output-token limit "
-            + f"({cap}, generated {completion_tokens} tokens); not retried — an identical "
+            + f"({cap}, {generated}); not retried — an identical "
             + "budget can only truncate again"
         )
         self.model: str = model
@@ -770,6 +804,7 @@ class OutputLimitError(LlmkitError):
         self.native_finish_reason: str | None = native_finish_reason
         self.diagnostics: OutputLimitDiagnostics | None = diagnostics
         self.usage: WireUsage | None = usage
+        self.approximate_cost: float | None = approximate_cost
 
 
 # llmkit's own fail-fast truncation signal — same pattern as the backpressure

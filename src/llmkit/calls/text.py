@@ -235,10 +235,13 @@ async def text_llm_call(
                 diagnostics = exc.diagnostics
                 usage = token_usage_from_output_limit(exc)
                 native_finish_reason = exc.native_finish_reason
+                cost = exc.approximate_cost
             elif isinstance(exc, FinishReasonError):
                 partial_text = exc.partial_text
                 native_finish_reason = exc.native_finish_reason
                 usage = token_usage_from_wire(exc.usage)
+                # The provider answered, so the attempt was paid for.
+                cost = exc.approximate_cost
             raise
         except BaseException as exc:
             # A cancellation (a host's ``asyncio.timeout`` around the call, a

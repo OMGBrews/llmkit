@@ -145,10 +145,10 @@ async def test_truncation_error_carries_cause_and_diagnostics() -> None:
 async def test_truncation_error_carries_partial_text_and_usage() -> None:
     """The unfinished answer, finish reason and token counts ride on
     ``err.diagnostics`` (not the message), so the failure can be read without
-    re-running it. The fixture reports no reasoning breakdown, yet
-    ``reasoning_tokens`` reads ``0``: instructor's usage accumulator rewrites
-    the response's usage and fills the missing breakdown with its zeroed
-    total, so on this path ``0`` cannot be told apart from "not reported"."""
+    re-running it. The fixture reports no reasoning breakdown, so
+    ``reasoning_tokens`` reads ``None``: the counts come from the truncated
+    send's own usage, not instructor's in-call tally, which zero-fills a
+    missing breakdown."""
     err, _calls = await _drive_truncated(max_tokens=64)
     assert err.diagnostics == OutputLimitDiagnostics(
         partial_text='{"ok": tru',
@@ -156,7 +156,7 @@ async def test_truncation_error_carries_partial_text_and_usage() -> None:
         prompt_tokens=7,
         completion_tokens=64,
         total_tokens=71,
-        reasoning_tokens=0,
+        reasoning_tokens=None,
     )
     assert '{"ok": tru' not in str(err)
 

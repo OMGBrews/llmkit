@@ -436,6 +436,7 @@ async def _stream_tools_once(
                     model=(provider or build_provider()).litellm_model(model),
                     max_tokens=max_tokens,
                     usage=item.usage,
+                    cost=item.approximate_cost,
                 )
                 try:
                     parsed_calls, invalid_calls = parse_tool_calls(item.raw_calls, definitions)
@@ -473,7 +474,13 @@ async def _stream_tools_once(
             partial_text = exc.partial_text
             native_finish_reason = exc.native_finish_reason
             usage = token_usage_from_wire(exc.usage)
-        elif isinstance(exc, ToolArgumentError):
+        if isinstance(exc, OutputLimitError | FinishReasonError) and (
+            exc.approximate_cost is not None
+        ):
+            # The attempt was paid for; a cost already held from the terminal
+            # item is never overwritten with ``None``.
+            cost = exc.approximate_cost
+        if isinstance(exc, ToolArgumentError):
             partial_text = rejected_arguments_text(exc)
         raise
     except BaseException as exc:

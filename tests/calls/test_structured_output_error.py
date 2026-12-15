@@ -312,14 +312,14 @@ async def _debits_into(debits: list[int | None]) -> AsyncGenerator[MagicMock]:
 
 
 @pytest.mark.parametrize(
-    ("reply", "counts"),
+    ("reply", "counts", "cost"),
     # A malformed answer is re-asked once (the default repair allowance), so
-    # its usage is instructor's in-call total over two sends; a reply with no
+    # its usage and cost are in-call totals over two sends; a reply with no
     # choices ends the attempt after one.
-    [("malformed", (6, 4, 10)), ("no_choice", (3, 2, 5))],
+    [("malformed", (6, 4, 10), 0.002), ("no_choice", (3, 2, 5), 0.001)],
 )
 async def test_a_failed_parse_is_debited_and_recorded_with_what_it_cost(
-    reply: str, counts: tuple[int, int, int]
+    reply: str, counts: tuple[int, int, int], cost: float
 ) -> None:
     """A failed parse was paid for: the provider's usage is debited to the TPM
     limiter and recorded with the cost, as a parsed answer's is."""
@@ -346,14 +346,14 @@ async def test_a_failed_parse_is_debited_and_recorded_with_what_it_cost(
     assert debits == [counts[2]]
     assert caught.value.usage is not None
     assert caught.value.usage.counts() == counts
-    assert caught.value.approximate_cost == 0.001
+    assert caught.value.approximate_cost == pytest.approx(cost)
     [record] = records
     assert record.usage == dict(
         zip(("prompt_tokens", "completion_tokens", "total_tokens"), counts, strict=True),
         cache_write_tokens=None,
         cached_read_tokens=None,
     )
-    assert record.approximate_cost == 0.001
+    assert record.approximate_cost == pytest.approx(cost)
 
 
 async def test_empty_choices_stop_a_repair_without_losing_prior_usage() -> None:
@@ -382,7 +382,8 @@ async def test_empty_choices_stop_a_repair_without_losing_prior_usage() -> None:
     assert debits == [11]
     assert caught.value.usage is not None
     assert caught.value.usage.counts() == (7, 4, 11)
-    assert caught.value.approximate_cost == 0.002
+    # Both sends were paid for: the cost is their sum, as the usage is.
+    assert caught.value.approximate_cost == pytest.approx(0.003)
     [record] = records
     assert record.usage == {
         "prompt_tokens": 7,
@@ -391,7 +392,7 @@ async def test_empty_choices_stop_a_repair_without_losing_prior_usage() -> None:
         "cache_write_tokens": None,
         "cached_read_tokens": None,
     }
-    assert record.approximate_cost == 0.002
+    assert record.approximate_cost == pytest.approx(0.003)
 
 
 async def test_a_paid_parse_failure_is_accounted_when_the_repair_fails_on_transport() -> None:
