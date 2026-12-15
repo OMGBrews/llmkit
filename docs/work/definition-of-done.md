@@ -202,6 +202,9 @@ deployments.
   credentials; its evidence comes from a maintainer's run.
 - Whether a PyPI upload route exists outside `publish.yml` is unconfirmed, so the release
   requirements are recorded as procedural.
+- The weekly scheduled CI run has no skip-count ceiling and prints no skip reasons, and
+  its failures and missed or late runs are reported only in the Actions history. The
+  maintainers' work environment tracks both.
 
 ## Scheduled verification
 
@@ -211,7 +214,7 @@ deployments.
   - Schedule: Mondays at 06:00 UTC.
   - Runs in: GitHub Actions on hosted Linux, macOS and Windows runners.
   - Conditional on: unconditional
-  - Skip report: No change filter. Inspect pytest output for individual skips. A skipped or cancelled upstream job fails the summary.
+  - Skip report: No change filter, and a skipped or cancelled upstream job fails the summary. Pytest prints skip counts but not reasons. Expected skips, by reason: the 110 live tests without `--run-live`; a few route and environment tests that do not apply to a provider, such as Google AI Studio having no default endpoint; and tests bound to another operating system. Windows skips about 40 more, because fork, permission bits and other POSIX filesystem tests do not run there. macOS skips three more whose reasons the hosted log does not show. Other systems skip the Windows creation-mode measurement. No skip-count ceiling exists, so a run whose suite mostly skipped would still pass; see Known gaps.
   - Failure report: Check the CI run and individual job logs in Actions. No issue is filed by this workflow.
   - Evidence type: automated
   - Evidence state: available
@@ -238,11 +241,32 @@ requires no live provider credentials.
 ## Local verification evidence
 
 At `8590944ecdb8` the weekly resolution was mentioned without its time,
-skip handling or failure report. Compared the schedule, matrix and
-`ci-ok` success checks against the workflow on Linux. This documentation
-change does not exercise a hosted run or the separate live schedule.
+skip handling or failure report. The declaration landed in `9793b72`. Its
+schedule, matrix and `ci-ok` success checks were compared with the
+workflow on Linux. Both the strict declaration check and
+`python3 scripts/check_doc_links.py` exited 0 on nine tracked Markdown
+files, with no tracked changes during either run. Only documentation changed,
+so no hosted run or live schedule was exercised by that change.
 
-On the working changes both the strict declaration check and
-`python3 scripts/check_doc_links.py` exited 0. All nine tracked Markdown
-files were checked, with no tracked changes during either run. Only
-documentation changed.
+Scheduled CI run `49423681236` at `9793b72` concluded `success`; `ci-ok`
+reported all four upstream jobs succeeded. Its pytest summaries:
+
+| Cell | Passed | Skipped |
+|---|---|---|
+| ubuntu 3.12, 3.13, 3.14 | 4359 | 115 |
+| macOS 3.13 | 4356 | 118 |
+| Windows 3.13 | 4319 | 155 |
+| floors | 4358 | 116 |
+
+The run started about 18 hours after its 06:00 UTC slot. The hosted log
+has no skip reasons. Skip reasons were read from a local
+`uv run pytest -rs` at `9793b72`, on Linux with Python 3.13.18 and
+uv 0.13.7. Of its 116 skips, 110 were live tests and 4 were route
+tests that do not apply to a provider. One was the Windows creation-mode
+measurement, and one a fork test this LiteLLM cannot exercise. Platform
+extras are attributed from the tests' skip markers.
+
+That local run exited 1, so it is skip evidence only. Two tests in
+`tests/logging/test_delivery.py` failed on subprocess deadlines with a host
+load average near 47. An isolated rerun of that file failed six different
+tests. The hosted cells passed the same tests.
