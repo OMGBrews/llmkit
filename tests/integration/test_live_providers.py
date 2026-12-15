@@ -1780,14 +1780,26 @@ async def test_live_ollama_buffered_integer_tool() -> None:
 # translates is measured here against the live provider: the request is
 # accepted, and the call record carries the tier the provider reported serving
 # (``None`` where the provider reports none). The rows llmkit refuses before
-# sending are pinned offline in tests/providers/test_service_tier_translation.py;
-# the canaries below re-measure the provider behaviour two of those refusals
-# rest on, so a provider or LiteLLM change that lifts it is noticed.
+# sending are pinned offline in tests/providers/test_service_tier_translation.py
+# and tests/providers/test_vertex_service_tier.py. Two tests below re-measure
+# provider behaviour the table rests on, so a provider or LiteLLM change is
+# noticed: Bedrock's 400 for a tier its model does not offer (why llmkit
+# forwards the portable names without checking the model), and LiteLLM
+# dropping Vertex's "auto" without a word (why llmkit refuses it).
 
 
-async def _tier_roundtrip(provider: Provider, model: str, tier: str) -> str | None:
-    """Send one small text call asking for *tier*; return the served tier recorded."""
-    built = make_provider(provider, model=model, **_live_credentials(provider))
+async def _tier_roundtrip(
+    provider: Provider, model: str, tier: str, *, vertex_location: str | None = None
+) -> str | None:
+    """Send one small text call asking for *tier*; return the served tier recorded.
+
+    *vertex_location* overrides the configured Vertex location, for a tier
+    Vertex offers only in some locations.
+    """
+    credentials = _live_credentials(provider)
+    if vertex_location is not None:
+        credentials["vertex_location"] = vertex_location
+    built = make_provider(provider, model=model, **credentials)
     with capture_llm_records() as records:
         text = await text_llm_call(
             "Reply with the single word: ok",
@@ -1842,6 +1854,13 @@ _SERVED_TIER_CASES = [
     pytest.param(
         Provider.ANTHROPIC, "claude-opus-5-5", "priority", "fast", id="anthropic-priority-fast"
     ),
+    # Vertex, in the configured location, from LiteLLM 1.112.0 (which sends the tier
+    # as a request header). _VERTEX_MODEL must be a Gemini id: VERTEX_SMOKE_MODEL can
+    # point it at a partner model, which llmkit refuses a tier on. Flex is measured
+    # separately, in "global", because Vertex does not offer it in every location.
+    pytest.param(Provider.VERTEX, _VERTEX_MODEL, "priority", "priority", id="vertex-priority"),
+    # "default" is sent as a request with no tier; Vertex reports the standard lane.
+    pytest.param(Provider.VERTEX, _VERTEX_MODEL, "default", "default", id="vertex-default"),
 ]
 
 
@@ -1884,21 +1903,38 @@ async def test_openrouter_reports_the_tier_it_served_live() -> None:
 
 
 @pytest.mark.asyncio
-async def test_vertex_rejects_the_tier_litellm_sends_live() -> None:
-    """Canary for the Vertex refusal: Vertex answers LiteLLM's tier form with a 400.
+async def test_vertex_serves_flex_in_the_global_location_live() -> None:
+    """Vertex serves and reports flex in "global", whatever location the suite is configured for.
 
-    llmkit refuses every tier on Vertex because of this. If the request starts
-    succeeding, LiteLLM or Vertex has changed and the refusal should be revisited.
+    Vertex does not offer flex in every location: in "us" it answered with a
+    400 ("Flex API is not supported for project: ... or selected region.",
+    measured 2026-12-15), so llmkit forwards flex without checking the location
+    and this case pins the one where it is served.
+    """
+    served = await _tier_roundtrip(Provider.VERTEX, _VERTEX_MODEL, "flex", vertex_location="global")
+    assert served == "flex"
+
+
+@pytest.mark.asyncio
+async def test_vertex_auto_is_served_on_the_standard_lane_live() -> None:
+    """Canary for the Vertex "auto" refusal: LiteLLM drops "auto" and Vertex serves the standard lane.
+
+    llmkit refuses "auto" on Vertex because LiteLLM sends a request with no tier
+    for it. If this starts reporting another tier, LiteLLM has begun sending
+    "auto" as something, and the refusal should be revisited. The "standard"
+    refusal cannot be watched this way: a dropped and an honoured standard
+    request both report the standard lane, so that refusal rests on reading
+    LiteLLM's source.
     """
     credentials = _live_credentials(Provider.VERTEX)
-    with pytest.raises(BadRequestError, match="service_tier"):
-        _ = await litellm.acompletion(
-            model=f"vertex_ai/{_VERTEX_MODEL}",
-            messages=[{"role": "user", "content": "Reply with the single word: ok"}],
-            service_tier="priority",
-            vertex_project=credentials.get("vertex_project"),
-            vertex_location=credentials.get("vertex_location"),
-        )
+    response = await litellm.acompletion(
+        model=f"vertex_ai/{_VERTEX_MODEL}",
+        messages=[{"role": "user", "content": "Reply with the single word: ok"}],
+        service_tier="auto",
+        vertex_project=credentials.get("vertex_project"),
+        vertex_location=credentials.get("vertex_location"),
+    )
+    assert getattr(response, "service_tier", None) == "default", response
 
 
 @pytest.mark.asyncio

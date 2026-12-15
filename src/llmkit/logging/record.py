@@ -224,13 +224,16 @@ class LLMCallRecord:
     last response, or on the last stream frame that reported one, as LiteLLM
     delivered it and unmapped by llmkit: the response's own ``service_tier``,
     its usage block's ``service_tier``, or Google's ``trafficType`` as
-    LiteLLM keeps it. When the request asked for Anthropic fast mode, the
+    LiteLLM keeps it. From LiteLLM 1.112.0 LiteLLM maps a Vertex
+    ``trafficType`` to ``"default"``, ``"priority"`` or ``"flex"`` itself;
+    below it the record carries the raw traffic type, such as
+    ``"ON_DEMAND"``. When the request asked for Anthropic fast mode, the
     usage block's ``speed`` (``"fast"`` or ``"standard"``) comes first, so
     a fast-mode call records ``"priority"`` requested and ``"fast"`` served.
     ``None`` means no tier reached llmkit, never that the requested tier was
     served. Because the value is the provider's own word, the two compare
     only where the response answers in the request's vocabulary: Google's
-    ``ON_DEMAND`` and Anthropic's ``fast`` never equal a requested tier
+    raw traffic type and Anthropic's ``fast`` never equal a requested tier
     name. A cache hit records the requested tier and a ``None`` served
     tier. Both fields are in the YAML body and the index line.
 

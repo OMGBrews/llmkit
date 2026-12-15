@@ -156,7 +156,7 @@ type ReasoningEffort = Literal["disable", "lowest", "low", "medium", "high"] | s
 #: - ``"default"`` asks for the provider's standard tier.
 #: - ``"flex"`` asks for a cheaper, slower tier where the route sells one.
 #: - ``"priority"`` asks for the provider's paid faster lane: the priority tier
-#:   on OpenAI, Bedrock and Google AI Studio, and fast mode (``speed: "fast"``)
+#:   on OpenAI, Bedrock, Google AI Studio and Vertex Gemini, and fast mode (``speed: "fast"``)
 #:   on Anthropic models that support it.
 #:
 #: Any other string is the provider's own tier name and is forwarded only where

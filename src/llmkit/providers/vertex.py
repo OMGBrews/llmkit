@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from importlib.metadata import version
 from typing import ClassVar, override
 
 import instructor
@@ -14,6 +16,46 @@ from llmkit.providers.base import (
     require_google_auth_sdk,
     resolve_gemini_structured_output,
 )
+
+#: The tiers forwarded on a Gemini model, compared lower-cased.
+_VERTEX_FORWARDED_TIERS = frozenset({"priority", "flex", "default"})
+
+#: The first LiteLLM release that sends ``"priority"`` and ``"flex"`` to Vertex
+#: as the ``X-Vertex-AI-LLM-Shared-Request-Type`` header: the 1.111.1 wheel has
+#: neither the header name nor ``VERTEX_SHARED_REQUEST_TIERS``, the 1.112.0
+#: wheel has both, and PyPI lists no stable release between them (inspected
+#: 2026-12-15). Earlier releases send the tier in the request body.
+_FIRST_HEADER_RELEASE = (1, 112, 0)
+_FIRST_HEADER_RELEASE_TEXT = ".".join(str(part) for part in _FIRST_HEADER_RELEASE)
+
+#: A final release, optionally a post-release; pre-releases and dev builds do not match.
+_RELEASE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:\.post\d+)?")
+
+
+def _litellm_sends_vertex_tier_header() -> bool:
+    """Whether the installed LiteLLM is at least the first header-sending release.
+
+    Reads the installed distribution's version without importing LiteLLM.
+    Any version that is not a three-part final release, or a post-release of
+    one, counts as too old: a pre-release or dev build of 1.112.0 may predate
+    the header, so an unrecognised version refuses rather than sends.
+    """
+    match = _RELEASE.fullmatch(version("litellm"))
+    if match is None:
+        return False
+    release = (int(match[1]), int(match[2]), int(match[3]))
+    return release >= _FIRST_HEADER_RELEASE
+
+
+def _is_tuned_endpoint(model: str) -> bool:
+    """Whether *model* names a tuned Gemini endpoint, LiteLLM's ``gemini/<endpoint id>`` form.
+
+    The same test LiteLLM's Gemini transform uses to tell a tuned endpoint
+    from a base model: a ``gemini/`` prefix whose name does not start with
+    ``gemini-``.
+    """
+    prefix, _, name = model.partition("/")
+    return prefix == "gemini" and not name.startswith("gemini-")
 
 
 class VertexProvider(BaseProvider):
@@ -215,20 +257,69 @@ class VertexProvider(BaseProvider):
 
     @override
     def service_tier_kwargs(self, tier: ServiceTier, model: str) -> dict[str, object]:
-        """Refuse every tier on every model.
+        """Forward ``"priority"``, ``"flex"`` and ``"default"`` on Gemini models; refuse the rest.
 
-        Gemini models: LiteLLM sends the tier in the lower-case form Google AI
-        Studio takes, and Vertex rejects every such value with a 400 (measured
-        live on gemini-3.1-flash-lite for ``"default"``, ``"flex"``,
-        ``"priority"`` and ``"auto"``, 2026-11-17). Partner models, Claude
-        included: LiteLLM refuses the argument on these routes.
+        From LiteLLM 1.112.0, LiteLLM's Gemini transform sends ``"priority"``
+        and ``"flex"`` to Vertex as the ``X-Vertex-AI-LLM-Shared-Request-Type``
+        request header and sends ``"default"`` as a request with no tier.
+        Measured live on 2026-12-15 at LiteLLM 1.113.5 on
+        ``gemini-3.1-flash-lite``: ``"priority"`` was served and reported as
+        ``priority``; ``"default"`` was served on the standard lane and
+        reported as ``default``; ``"flex"`` was served and reported as
+        ``flex`` in location ``global`` and refused by Vertex with a 400
+        (``Flex API is not supported for project: … or selected region.``) in
+        ``us``, so whether flex is available depends on the location. The
+        value is forwarded as written; LiteLLM lower-cases it for the header.
+
+        Refused before sending, in this order:
+
+        - Any model LiteLLM does not route through its Gemini transform
+          (partner models such as Claude, Gemma, Model Garden and legacy ids),
+          decided with LiteLLM's own ``get_vertex_ai_model_route``, and a
+          tuned Gemini endpoint (``gemini/<endpoint id>``), which that
+          transform does reach. LiteLLM refuses the argument for Claude; what
+          happens to a tier on the other routes and on a tuned endpoint is
+          unmeasured.
+        - Every value under a LiteLLM older than 1.112.0, which sends the tier
+          in the request body instead, in a form Vertex answered with a 400
+          (``Invalid value at 'service_tier'``, measured 2026-11-17).
+        - Any other value. LiteLLM drops ``"auto"`` and ``"unspecified"``
+          without a word, accepts ``"standard"`` and ``"standard_only"`` and
+          sends them with no tier (read from LiteLLM 1.113.5's source; a
+          dropped and an honoured standard request look the same on the
+          wire), and raises its own error for any other name.
         """
-        self.refuse_service_tier(
-            tier,
-            model,
-            "Vertex rejects the service tier LiteLLM sends for Gemini models, and LiteLLM "
-            + "refuses it for partner models",
+        from litellm.llms.vertex_ai.common_utils import (
+            VertexAIModelRoute,
+            get_vertex_ai_model_route,
         )
+
+        if get_vertex_ai_model_route(model) != VertexAIModelRoute.GEMINI or _is_tuned_endpoint(
+            model
+        ):
+            self.refuse_service_tier(
+                tier,
+                model,
+                "LiteLLM sends a Vertex service tier only for Gemini models, and it is measured "
+                + "only on Gemini base models; LiteLLM refuses the argument for partner models "
+                + "such as Claude",
+            )
+        if not _litellm_sends_vertex_tier_header():
+            self.refuse_service_tier(
+                tier,
+                model,
+                "the installed LiteLLM sends the tier in the request body, which Vertex answered "
+                + f"with a 400 when last measured (2026-11-17); upgrade LiteLLM to {_FIRST_HEADER_RELEASE_TEXT} or later",
+            )
+        if tier.lower() not in _VERTEX_FORWARDED_TIERS:
+            self.refuse_service_tier(
+                tier,
+                model,
+                'Vertex takes only "priority", "flex" and "default"; LiteLLM drops "auto" and '
+                + '"unspecified" without a word, sends "standard" and "standard_only" with no '
+                + "tier, and refuses any other name",
+            )
+        return {"service_tier": tier}
 
     @override
     @classmethod
