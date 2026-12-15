@@ -112,6 +112,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Paid failed attempts record what they cost.** A completion the provider
+  truncated (`OutputLimitError`), filtered (`ContentFilterError`) or marked
+  failed (`ProviderFailureError`) was still answered and billed, but its record
+  wrote `approximate_cost: null` and a `$?` header on most lanes, so a sum over
+  a log folder left out exactly the attempts that ran away. Every lane now
+  records the reported cost in the YAML, header line 1 and `index.jsonl`.
+  `FinishReasonError` and `OutputLimitError` gain an `approximate_cost`
+  attribute. `$?` now means no completion arrived, the model is unpriced, or a
+  stream reported no usage; the reader's guide in new log folders says so,
+  and folders that already hold a guide keep it.
+- **A structured attempt's cost covers its repair sends.** After instructor's
+  in-call schema repair, `approximate_cost` (on the record, on
+  `StructuredOutputError` and on the errors above) was the last send's cost
+  while `usage` was the in-call total; it is now the sum of every send that
+  returned. A repair that ends in a content filter or provider failure now
+  records and debits to the TPM limit the in-call total `usage` rather than
+  the last send's. A truncation after a repair now reports the truncated
+  send's own counts in `output_limit`, `OutputLimitError.completion_tokens`,
+  its `diagnostics` and its message (it used to report the in-call total, so
+  a reply under `max_tokens=5` could read "generated 10 tokens"), while its
+  `usage` stays the total. A structured truncation's `diagnostics` and
+  `output_limit` now write `reasoning_tokens: null` when the provider reported
+  no breakdown, where instructor's tally wrote `0`.
+- **A structured truncation is debited to the TPM limit.** It was the one
+  ending of a structured attempt that debited nothing.
+- **A truncation with no reported count no longer says "generated None
+  tokens".** The `OutputLimitError` message reads "generated token count not
+  reported" instead.
+
 - Text and tool streams retain their own `queue_wait_ms` even when the
   consumer makes another call between chunks.
 - A completed tool stream's `duration_ms` stops when the final result is
@@ -178,7 +207,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `approximate_cost`, which used to be `null`, and debits those tokens to the
   TPM limit, including when the repair re-ask then fails on transport (the
   record then names the transport error). `StructuredOutputError` gains
-  `usage` and `approximate_cost`, filled on the structured and compose lanes.
+  `usage` and `approximate_cost`, filled on the structured and compose lanes;
+  on the structured lane both are totals over the attempt's repair sends (see
+  "Paid failed attempts record what they cost" above).
 
 - **A rejected answer stays in the record.** A validation-failure record now
   keeps the rejected answer in `partial_text`: the answer text on the

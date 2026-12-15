@@ -95,7 +95,7 @@ For record format version {format_version}; check each record's `format_version`
 - **One `.yaml` file is one attempt.** Attempts share a `call_id`. A call failed only
   if its highest `attempt` ended in error. An earlier `ERROR` can precede a successful retry.
 - **Header line 1**, the verdict: `# ok|ERROR | feature/label | model | schema | <ms>ms | $<cost>`.
-  `$?` means no cost estimate (a failed attempt, an unpriced model, a stream without usage).
+  `$?` means no cost estimate (no completion arrived, an unpriced model, a stream without usage).
 - **Header line 2** gives start time, `call=<first 8 of call_id> attempt=<n>`,
   `repairs=<n>` for re-asks (tool retries count on the attempt after the rejection)
   and `cache=hit` for a cached answer (`source_call_id` identifies its original call).

@@ -70,12 +70,15 @@ class LLMCallRecord:
     by the record, not deeply immutable; mutating them cannot affect retries.
 
     ``approximate_cost`` is a best-effort USD estimate for budget
-    visibility — NOT a billing figure. It is sourced from LiteLLM's
-    per-response cost or its calculator over streamed token usage (no local
-    price table), preferring a provider-reported cost. It is ``None`` when
-    pricing is unavailable, including nonlocal zero-price table placeholders,
-    or an error prevents the transport metadata from returning.
-    A cache hit records ``0.0``: nothing was paid for it.
+    visibility — NOT a billing figure. It is sourced from LiteLLM's cost for
+    each completion or its calculator over streamed token usage (no local
+    price table), preferring a provider-reported cost. It covers every
+    completion the attempt was charged for: one that ended truncated,
+    filtered or provider-failed, and on the structured lane the sum over
+    instructor's in-call repair sends. It is ``None`` when pricing is
+    unavailable, including nonlocal zero-price table placeholders, or when no
+    completion arrived (a transport failure before any response, an abandoned
+    stream). A cache hit records ``0.0``: nothing was paid for it.
 
     ``call_id`` is one ``uuid4`` hex per *logical* call and ``attempt`` the
     1-based attempt number within it, so the N records a retried call

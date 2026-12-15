@@ -195,6 +195,7 @@ type Outcome = Literal[
     "rejected_cache_hit",
     "output_limit",
     "content_filter",
+    "provider_failure",
     "mid_stream_failure",
     "abandoned_stream",
     "cancellation",
@@ -271,6 +272,11 @@ _TRUNCATED_RESPONSE: dict[Family, object] = {
     "tool_stream": {"text": _TRUNCATED, "tool_calls": []},
 }
 _FILTERED = "blocked part"
+_FAILED = "broken part"
+#: What a paid failed attempt reports: a truncated, filtered or provider-failed
+#: completion was still answered and billed, so its cost is recorded. Distinct
+#: from the success cost, so a cell cannot pass on another cell's value.
+_PAID_FAILURE_COST = 0.002
 _TRANSPORT: dict[Outcome, str] = {
     "rate_limit": "RateLimitError",
     "service_unavailable": "ServiceUnavailableError",
@@ -334,9 +340,9 @@ def _cells() -> list[Cell]:
                     ),
                 )
             )
-        # Validation failures. A failed parse was paid for: its usage (the
-        # in-call total over the default one repair re-ask, two sends) and
-        # cost are recorded, and the rejected answer is in ``partial_text``.
+        # Validation failures. A failed parse was paid for: its usage and
+        # cost (in-call totals over the default one repair re-ask, two sends
+        # of $0.001) are recorded, and the rejected answer is in ``partial_text``.
         cells.append(
             Cell(
                 family,
@@ -355,7 +361,7 @@ def _cells() -> list[Cell]:
                             "cached_read_tokens": None,
                         }
                     ),
-                    approximate_cost=eq(0.001),
+                    approximate_cost=eq(0.002),
                     partial_text=eq("not json"),
                     finish_reason=STOP,
                 ),
@@ -526,7 +532,10 @@ def _cells() -> list[Cell]:
                     partial_text=eq(_TRUNCATED),
                     response=eq(_TRUNCATED_RESPONSE[family]),
                     finish_reason=eq("length"),
+                    usage=eq(_USAGE_DUMP),
+                    approximate_cost=eq(_PAID_FAILURE_COST),
                 ),
+                header_cost=str(_PAID_FAILURE_COST),
             )
         )
         cells.append(
@@ -539,7 +548,29 @@ def _cells() -> list[Cell]:
                     partial_text=eq(_FILTERED),
                     finish_reason=eq("content_filter"),
                     output_limit=NULL,
+                    usage=eq(_USAGE_DUMP),
+                    approximate_cost=eq(_PAID_FAILURE_COST),
                 ),
+                header_cost=str(_PAID_FAILURE_COST),
+            )
+        )
+        # A failure the provider reported under ``stop`` (a native reason in
+        # FAILURE_NATIVES); retry=NO_RETRY keeps it to one attempt.
+        cells.append(
+            Cell(
+                family,
+                "provider_failure",
+                one(
+                    "ERROR",
+                    error=matches(r"ProviderFailureError: .+"),
+                    partial_text=eq(_FAILED),
+                    finish_reason=STOP,
+                    native_finish_reason=eq("MALFORMED_RESPONSE"),
+                    output_limit=NULL,
+                    usage=eq(_USAGE_DUMP),
+                    approximate_cost=eq(_PAID_FAILURE_COST),
+                ),
+                header_cost=str(_PAID_FAILURE_COST),
             )
         )
         cells.append(
@@ -734,12 +765,28 @@ async def _drive_rejected_cache_hit(family: Family) -> None:
 
 
 async def _drive_output_limit(family: Family) -> None:
-    with install(lambda _r: Reply.text(_TRUNCATED, finish_reason="length")):
+    reply = Reply.text(_TRUNCATED, finish_reason="length", usage=_USAGE, cost=_PAID_FAILURE_COST)
+    with install(lambda _r: reply):
         await _expect_raise(call(family, label=_LABEL))
 
 
 async def _drive_content_filter(family: Family) -> None:
-    with install(lambda _r: Reply.text(_FILTERED, finish_reason="content_filter")):
+    reply = Reply.text(
+        _FILTERED, finish_reason="content_filter", usage=_USAGE, cost=_PAID_FAILURE_COST
+    )
+    with install(lambda _r: reply):
+        await _expect_raise(call(family, label=_LABEL))
+
+
+async def _drive_provider_failure(family: Family) -> None:
+    reply = Reply.text(
+        _FAILED,
+        finish_reason="stop",
+        native_finish_reason="MALFORMED_RESPONSE",
+        usage=_USAGE,
+        cost=_PAID_FAILURE_COST,
+    )
+    with install(lambda _r: reply):
         await _expect_raise(call(family, label=_LABEL))
 
 
@@ -821,6 +868,7 @@ DRIVERS: dict[Outcome, Callable[[Family], Awaitable[None]]] = {
     "rejected_cache_hit": _drive_rejected_cache_hit,
     "output_limit": _drive_output_limit,
     "content_filter": _drive_content_filter,
+    "provider_failure": _drive_provider_failure,
     "mid_stream_failure": _drive_mid_stream,
     "abandoned_stream": _drive_abandoned,
     "cancellation": _drive_cancellation,

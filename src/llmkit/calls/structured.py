@@ -340,10 +340,13 @@ async def structured_llm_call[T: BaseModel](
                 diagnostics = exc.diagnostics
                 native_finish_reason = exc.native_finish_reason
                 usage = token_usage_from_output_limit(exc)
+                cost = exc.approximate_cost
             elif isinstance(exc, FinishReasonError):
                 partial_text = exc.partial_text
                 native_finish_reason = exc.native_finish_reason
+                # In-call totals: every repair send the attempt paid for.
                 usage = token_usage_from_wire(exc.usage)
+                cost = exc.approximate_cost
             elif isinstance(exc, StructuredOutputError):
                 native_finish_reason = exc.native_finish_reason
                 # The rejected answer and what it cost: a failed parse was

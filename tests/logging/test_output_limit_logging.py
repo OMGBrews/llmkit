@@ -113,8 +113,9 @@ async def test_truncated_call_yaml_keeps_partial_text_and_usage(log_dir: Path) -
         "prompt_tokens": 7,
         "completion_tokens": 64,
         "total_tokens": 71,
-        # instructor's usage accumulator zero-fills a missing breakdown.
-        "reasoning_tokens": 0,
+        # The truncated send's own counts: a breakdown it did not report is
+        # unknown, not instructor's zero-filled tally.
+        "reasoning_tokens": None,
     }
     assert str(doc["error"]).startswith("OutputLimitError: ")
     assert doc["response"] is None
