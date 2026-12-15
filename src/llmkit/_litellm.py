@@ -778,9 +778,11 @@ def _served_service_tier(raw: object, *, speed_sent: bool = False) -> str | None
     ``ModelResponseStream``, not a declared field), the usage block's
     ``service_tier``, then ``_hidden_params["provider_specific_fields"]
     ["traffic_type"]``, where LiteLLM's Gemini transform keeps Google's
-    ``trafficType``. The first non-empty string wins; nothing is mapped, so
-    Google's ``ON_DEMAND`` stays ``ON_DEMAND``. Total ``getattr``: nothing here
-    raises.
+    ``trafficType``. The first non-empty string wins and llmkit maps nothing.
+    From LiteLLM 1.112.0 LiteLLM itself maps a Vertex ``trafficType`` to a
+    top-level ``service_tier`` (``default``, ``priority`` or ``flex``), which
+    comes first; below it Google's raw ``ON_DEMAND`` and the like reach the
+    record unmapped. Total ``getattr``: nothing here raises.
     """
     usage = getattr(raw, "usage", None)
     candidates: list[object] = [getattr(usage, _FAST_MODE_KEY, None)] if speed_sent else []

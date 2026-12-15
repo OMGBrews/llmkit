@@ -3,8 +3,10 @@
 ``BaseProvider.service_tier_kwargs`` turns the tier the host asked for into the
 request arguments a route sends, or raises
 :class:`~llmkit.ServiceTierUnsupportedError` before anything is sent. The
-expected rows below come from live measurement on 2026-11-17 (LiteLLM 1.109.1);
-the provider docstrings carry the evidence. The table is keyed by
+expected rows below come from live measurement on 2026-11-17 (LiteLLM 1.109.1),
+and the Vertex rows from 2026-12-15 (LiteLLM 1.113.5); the provider docstrings
+carry the evidence. The Vertex version condition, refusal reasons and wire
+form are in ``test_vertex_service_tier.py``. The table is keyed by
 :class:`~llmkit.Provider`, so a new provider fails here until its behaviour is
 stated.
 
@@ -15,9 +17,11 @@ rejects a value that is not a non-empty string or ``None``.
 
 from __future__ import annotations
 
+from importlib.metadata import version
 from typing import cast
 
 import pytest
+from packaging.version import Version
 
 from llmkit import LLMClientConfig, Provider, ServiceTierUnsupportedError
 from llmkit.providers import build_provider, make_provider
@@ -53,6 +57,29 @@ def _forwarded(tier: str) -> tuple[str, object]:
 def _refused(tier: str) -> tuple[str, object]:
     return (tier, _REFUSED)
 
+
+#: LiteLLM sends a Vertex tier as a request header from 1.112.0; below it every
+#: Vertex value is refused. The floors job runs this file at the lowest
+#: declared LiteLLM, so the Vertex rows branch on the installed version.
+_VERTEX_SENDS_TIER = Version(version("litellm")) >= Version("1.112.0")
+#: Forwarded on a Gemini model, in any letter case; LiteLLM lower-cases it.
+_VERTEX_FORWARDED = ("default", "flex", "priority", "Priority", "FLEX")
+#: Refused on every model: LiteLLM drops "auto" and "unspecified", sends
+#: "standard" and "standard_only" with no tier, strips a "service_tier_"
+#: prefix, and raises on any other name.
+_VERTEX_REFUSED = (
+    "auto",
+    "AUTO",
+    "Auto",
+    "unspecified",
+    "standard",
+    "standard_only",
+    "service_tier_priority",
+    _MADE_UP,
+)
+#: A partner model and a Vertex model LiteLLM does not send through its Gemini
+#: transform.
+_VERTEX_NOT_GEMINI = ("claude-sonnet-4-6", "gemma-3-27b-it")
 
 _OPENAI_COMPATIBLE_ROWS: list[tuple[str | None, list[tuple[str, object]]]] = [
     (
@@ -105,11 +132,21 @@ _TABLE: dict[Provider, list[tuple[str | None, list[tuple[str, object]]]]] = {
         )
     ],
     Provider.VERTEX: [
-        (
-            model,
-            [_refused(tier) for tier in ("default", "flex", "priority", "auto", _MADE_UP)],
-        )
-        for model in (None, "gemini-2.5-flash", "claude-sonnet-4-6")
+        *(
+            (
+                model,
+                [
+                    _forwarded(tier) if _VERTEX_SENDS_TIER else _refused(tier)
+                    for tier in _VERTEX_FORWARDED
+                ]
+                + [_refused(tier) for tier in _VERTEX_REFUSED],
+            )
+            for model in (None, "gemini-2.5-flash")
+        ),
+        *(
+            (model, [_refused(tier) for tier in _VERTEX_FORWARDED + _VERTEX_REFUSED])
+            for model in _VERTEX_NOT_GEMINI
+        ),
     ],
     Provider.CEREBRAS: [
         (None, [_refused(tier) for tier in ("default", "flex", "priority", _MADE_UP)])
