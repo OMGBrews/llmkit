@@ -51,6 +51,7 @@ from llmkit.calls import STREAM_ABANDONED_ERROR
 from llmkit.exceptions import underlying_provider_error
 from llmkit.logging import LLMCallRecord
 from llmkit.providers import OpenAIProvider
+from llmkit.sync import run_sync
 from llmkit.testing import FakeToolCall, Reply, TransportRequest, install
 from tests._support import OkSchema
 
@@ -484,6 +485,25 @@ async def test_a_host_timeout_around_a_buffered_call_is_recorded(lane: str) -> N
             async with asyncio.timeout(0.05):
                 _ = await _run(lane, retry=NO_RETRY)
     assert [record.error for record in records] == ["CancelledError"]
+
+
+@pytest.mark.parametrize("lane", _BUFFERED)
+def test_a_run_sync_timeout_around_a_buffered_call_is_recorded(lane: str) -> None:
+    """``run_sync``'s own wait expiring cancels the call; that is not a success.
+
+    The sync wrappers pass no wait of their own, so this is the direct
+    ``run_sync(coro, timeout=...)`` caller: the bridge abandons the wait and
+    cancels the task on the persistent loop. The record is written while that
+    cancellation unwinds, so it may land just after ``TimeoutError`` is raised.
+    """
+    with install(lambda r: _answer(r.kind, delay=_STALL)), capture_llm_records() as records:
+        with pytest.raises(TimeoutError):
+            _ = run_sync(_run(lane, retry=NO_RETRY), timeout=0.2)
+        landed = time.monotonic() + _STALL / 2
+        while not records and time.monotonic() < landed:
+            time.sleep(0.01)
+    assert [record.error for record in records] == ["CancelledError"]
+    assert cast("object", records[0].response) is None
 
 
 # --- Time to first chunk ----------------------------------------------------
