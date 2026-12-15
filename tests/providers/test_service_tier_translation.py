@@ -77,9 +77,9 @@ _VERTEX_REFUSED = (
     "service_tier_priority",
     _MADE_UP,
 )
-#: A partner model and a Vertex model LiteLLM does not send through its Gemini
-#: transform.
-_VERTEX_NOT_GEMINI = ("claude-sonnet-4-6", "gemma-3-27b-it")
+#: A partner model, a Vertex model LiteLLM does not send through its Gemini
+#: transform, and a tuned Gemini endpoint, which is unmeasured.
+_VERTEX_NOT_GEMINI = ("claude-sonnet-4-6", "gemma-3-27b-it", "gemini/1234567890")
 
 _OPENAI_COMPATIBLE_ROWS: list[tuple[str | None, list[tuple[str, object]]]] = [
     (

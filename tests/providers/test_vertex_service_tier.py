@@ -53,12 +53,15 @@ def _installed_litellm(monkeypatch: pytest.MonkeyPatch, installed: str) -> None:
     monkeypatch.setattr(vertex_module, "version", _version)
 
 
-@pytest.mark.parametrize("installed", ["1.108.0", "1.111.1", "1.111.99", "0.200.0", "unknown"])
+@pytest.mark.parametrize(
+    "installed",
+    ["1.108.0", "1.111.1", "1.111.99", "0.200.0", "1.112.0rc1", "1.112.0.dev0", "2.0", "unknown"],
+)
 @pytest.mark.parametrize("tier", ["priority", "flex", "default"])
 def test_every_tier_is_refused_below_the_first_header_release(
     monkeypatch: pytest.MonkeyPatch, installed: str, tier: str
 ) -> None:
-    """An older or unreadable LiteLLM version refuses, naming 1.112.0 as the upgrade."""
+    """An older, pre-release or unrecognised LiteLLM version refuses, naming 1.112.0."""
     _installed_litellm(monkeypatch, installed)
     provider = _vertex()
     with pytest.raises(ServiceTierUnsupportedError) as caught:
@@ -69,17 +72,20 @@ def test_every_tier_is_refused_below_the_first_header_release(
     assert repr(_GEMINI) in message
 
 
-@pytest.mark.parametrize("installed", ["1.112.0", "1.112.2", "1.113.5", "1.200.0", "2.0.0"])
-@pytest.mark.parametrize("tier", ["priority", "flex", "default"])
+@pytest.mark.parametrize(
+    "installed", ["1.112.0", "1.112.2", "1.113.5", "1.113.5.post1", "1.200.0", "2.0.0"]
+)
+@pytest.mark.parametrize("tier", ["priority", "flex", "default", "Priority", "FLEX", "Default"])
 def test_the_tier_is_forwarded_from_the_first_header_release(
     monkeypatch: pytest.MonkeyPatch, installed: str, tier: str
 ) -> None:
+    """Compared lower-cased, returned as written: LiteLLM lower-cases it for the header."""
     _installed_litellm(monkeypatch, installed)
     assert _vertex().service_tier_kwargs(tier, _GEMINI) == {"service_tier": tier}
 
 
 @pytest.mark.parametrize("installed", ["1.108.0", "1.113.5"])
-@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "gemma-3-27b-it"])
+@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "gemma-3-27b-it", "gemini/1234567890"])
 def test_a_model_outside_the_gemini_transform_is_refused_whatever_the_version(
     monkeypatch: pytest.MonkeyPatch, installed: str, model: str
 ) -> None:

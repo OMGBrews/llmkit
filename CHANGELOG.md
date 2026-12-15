@@ -625,16 +625,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   forwards only the three portable names, and only on LiteLLM's Converse
   route (a model LiteLLM sends through its invoke route is refused); Google
   AI Studio forwards everything but `"auto"`, which LiteLLM would send as
-  `"priority"`; Vertex forwards `"priority"`, `"flex"` and `"default"` on
-  Gemini models from LiteLLM 1.112.0, the first release that sends the tier
-  to Vertex as the `X-Vertex-AI-LLM-Shared-Request-Type` header, refuses
-  every value under an older LiteLLM (naming 1.112.0 as the upgrade) and on
-  any other model, and refuses any other value; Cerebras and Ollama refuse
-  every tier. The forwarded and translated rows were measured live on
-  2026-11-17 at LiteLLM 1.109.1 on every provider but Moonshot and Alibaba,
-  which are unmeasured, and the Vertex row on 2026-12-15 at LiteLLM 1.113.5
-  (flex served in location `global`, refused by Vertex with a 400 in `us`);
-  the refusals rest on LiteLLM's behaviour, probed offline. DeepSeek accepts every value and reports no
+  `"priority"`; Vertex, on Gemini base models and from LiteLLM 1.112.0 (the
+  first release that sends the tier to Vertex as the
+  `X-Vertex-AI-LLM-Shared-Request-Type` header), forwards `"priority"` and
+  `"flex"` and accepts `"default"`, which LiteLLM sends as a request with no
+  tier; it refuses every value under an older LiteLLM (naming 1.112.0 as the
+  upgrade), on any other model and for any other name; Cerebras and Ollama
+  refuse every tier. The forwarded and translated rows were measured live
+  on 2026-11-17 at LiteLLM 1.109.1 on every provider but Moonshot and
+  Alibaba, which are unmeasured, and the Vertex row on 2026-12-15 at LiteLLM
+  1.113.5 (flex served in location `global`, refused by Vertex with a 400 in
+  `us`). The refusals rest on LiteLLM's behaviour, probed offline; the
+  Vertex refusal below LiteLLM 1.112.0 also rests on a live 400 (2026-11-17).
+  DeepSeek accepts every value and reports no
   served tier, so it is forwarded but not confirmed. The README's per-provider
   table records each result. `testing.TransportRequest` gains `service_tier`,
   the tier the host asked for. The tier is not part of the response cache

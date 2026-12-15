@@ -28,21 +28,34 @@ _VERTEX_FORWARDED_TIERS = frozenset({"priority", "flex", "default"})
 _FIRST_HEADER_RELEASE = (1, 112, 0)
 _FIRST_HEADER_RELEASE_TEXT = ".".join(str(part) for part in _FIRST_HEADER_RELEASE)
 
-_RELEASE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+#: A final release, optionally a post-release; pre-releases and dev builds do not match.
+_RELEASE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:\.post\d+)?")
 
 
 def _litellm_sends_vertex_tier_header() -> bool:
     """Whether the installed LiteLLM is at least the first header-sending release.
 
-    Reads the installed distribution's version without importing LiteLLM. A
-    version string that does not start with three numeric parts counts as
-    too old, so an unreadable version refuses rather than sends.
+    Reads the installed distribution's version without importing LiteLLM.
+    Any version that is not a three-part final release, or a post-release of
+    one, counts as too old: a pre-release or dev build of 1.112.0 may predate
+    the header, so an unrecognised version refuses rather than sends.
     """
-    match = _RELEASE.match(version("litellm"))
+    match = _RELEASE.fullmatch(version("litellm"))
     if match is None:
         return False
     release = (int(match[1]), int(match[2]), int(match[3]))
     return release >= _FIRST_HEADER_RELEASE
+
+
+def _is_tuned_endpoint(model: str) -> bool:
+    """Whether *model* names a tuned Gemini endpoint, LiteLLM's ``gemini/<endpoint id>`` form.
+
+    The same test LiteLLM's Gemini transform uses to tell a tuned endpoint
+    from a base model: a ``gemini/`` prefix whose name does not start with
+    ``gemini-``.
+    """
+    prefix, _, name = model.partition("/")
+    return prefix == "gemini" and not name.startswith("gemini-")
 
 
 class VertexProvider(BaseProvider):
@@ -262,9 +275,11 @@ class VertexProvider(BaseProvider):
 
         - Any model LiteLLM does not route through its Gemini transform
           (partner models such as Claude, Gemma, Model Garden and legacy ids),
-          decided with LiteLLM's own ``get_vertex_ai_model_route``. LiteLLM
-          refuses the argument for Claude, and what it does with a tier on
-          the other routes is unmeasured.
+          decided with LiteLLM's own ``get_vertex_ai_model_route``, and a
+          tuned Gemini endpoint (``gemini/<endpoint id>``), which that
+          transform does reach. LiteLLM refuses the argument for Claude; what
+          happens to a tier on the other routes and on a tuned endpoint is
+          unmeasured.
         - Every value under a LiteLLM older than 1.112.0, which sends the tier
           in the request body instead, in a form Vertex answered with a 400
           (``Invalid value at 'service_tier'``, measured 2026-11-17).
@@ -279,19 +294,22 @@ class VertexProvider(BaseProvider):
             get_vertex_ai_model_route,
         )
 
-        if get_vertex_ai_model_route(model) != VertexAIModelRoute.GEMINI:
+        if get_vertex_ai_model_route(model) != VertexAIModelRoute.GEMINI or _is_tuned_endpoint(
+            model
+        ):
             self.refuse_service_tier(
                 tier,
                 model,
-                "LiteLLM sends a Vertex service tier only for Gemini models; it refuses the "
-                + "argument for partner models such as Claude",
+                "LiteLLM sends a Vertex service tier only for Gemini models, and it is measured "
+                + "only on Gemini base models; LiteLLM refuses the argument for partner models "
+                + "such as Claude",
             )
         if not _litellm_sends_vertex_tier_header():
             self.refuse_service_tier(
                 tier,
                 model,
-                "the installed LiteLLM sends the tier in a form Vertex rejects with a 400; "
-                + f"upgrade LiteLLM to {_FIRST_HEADER_RELEASE_TEXT} or later",
+                "the installed LiteLLM sends the tier in the request body, which Vertex answered "
+                + f"with a 400 when last measured (2026-11-17); upgrade LiteLLM to {_FIRST_HEADER_RELEASE_TEXT} or later",
             )
         if tier.lower() not in _VERTEX_FORWARDED_TIERS:
             self.refuse_service_tier(

@@ -1698,9 +1698,10 @@ async def test_live_ollama_buffered_integer_tool() -> None:
 # (``None`` where the provider reports none). The rows llmkit refuses before
 # sending are pinned offline in tests/providers/test_service_tier_translation.py
 # and tests/providers/test_vertex_service_tier.py. Two tests below re-measure
-# provider behaviour a refusal rests on, so a provider or LiteLLM change that
-# lifts it is noticed: Bedrock's 400 for a tier its model does not offer, and
-# LiteLLM dropping Vertex's "auto" without a word.
+# provider behaviour the table rests on, so a provider or LiteLLM change is
+# noticed: Bedrock's 400 for a tier its model does not offer (why llmkit
+# forwards the portable names without checking the model), and LiteLLM
+# dropping Vertex's "auto" without a word (why llmkit refuses it).
 
 
 async def _tier_roundtrip(
