@@ -22,7 +22,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from importlib import metadata
 from pathlib import Path
@@ -106,16 +106,16 @@ For record format version {format_version}; check each record's `format_version`
 - **`data:<type>;llmkit-elided,bytes=<n>,sha256=<hex>`** replaced an inline file over the
   sink's blob limit; `bytes` and `sha256` describe the decoded original.
 - **`index.jsonl`** rotates after a day with age retention, or independently by size; then only
-  timestamped generations may exist. Lines can outlive their YAML. Record filenames end in 8 random
+  timestamped generations may exist. Lines can outlive their YAML. A line without `file` counts
+  `dropped` records lost unwritten, for `reason` (`select(.dropped)`). Filenames end in 8 random
   hex digits. `run_id` is null unless `run_scope`, `set_run_id` or `LLMKIT_RUN_ID` sets it.
 
 Use `head -qn1 *.yaml` for verdicts, `grep -l '^# ERROR' *.yaml` for failed attempts,
 `grep -l 'repairs=' *.yaml` for repairs. Find failed calls across generations in Bash:
 ```bash
 pattern='^index(-[0-9]{{4}}(-[0-9]{{2}}){{2}}T([0-9]{{2}}-){{3}}[0-9]{{6}})?[.]jsonl$'
-for f in index*.jsonl; do
-  if [[ -f $f && $f =~ $pattern ]]; then cat "$f"; fi
-done | jq -s 'group_by(.call_id)[] | max_by(.attempt) | select(.error) | .file'
+for f in index*.jsonl; do if [[ -f $f && $f =~ $pattern ]]; then cat "$f"; fi; done |
+  jq -s 'map(select(.file)) | group_by(.call_id)[] | max_by(.attempt) | select(.error) | .file'
 ```
 """
 
@@ -420,7 +420,9 @@ class LocalYamlLogSink:
     paying to scan the whole prompt. The body is dumped with
     :class:`LogSafeDumper`, so the file is always ``yaml.safe_load``-able —
     plain tags only, never ``!!python/object``. ``index.jsonl`` carries one
-    short line per call (file, timestamp, feature, label, model, provider,
+    short line per attempt, plus a payload-free marker line without ``file``
+    for records lost before any write (see :meth:`write_drop_markers`). An
+    attempt's line holds (file, timestamp, feature, label, model, provider,
     schema, run_id, call_id, attempt, whether the response cache answered it,
     duration, queue wait, time to first chunk, cost, error, the requested and
     served service tier, the repair count, the error type, the token counts,
@@ -1459,6 +1461,53 @@ class LocalYamlLogSink:
                     record.label,
                     exc_info=True,
                 )
+            return exc
+        self._index_latch.succeeded()
+        return None
+
+    def write_drop_markers(self, folder: Path, losses: Mapping[str, int]) -> Exception | None:
+        """Append one marker line per loss reason to *folder*'s ``index.jsonl``.
+
+        A marker says that ``dropped`` records were lost for ``reason`` before
+        any sink write, so a reader of the folder knows it is incomplete. It
+        has no ``file`` key, which is how a reader tells it from an attempt's
+        line, and carries no record payload: only the count, the reason, the
+        write time as ``timestamp`` (so retention ages it like a call), the
+        process id and the two format stamps.
+
+        The registry calls this right after a successful write, with the
+        folder that record landed in, and only when losses are pending; a
+        folder with no losses never gets a marker. Every line goes out in one
+        ``write``, so the reasons are recorded together or not at all. Like
+        :meth:`_append_index`, any :class:`Exception` is swallowed with the
+        index latch's warning and returned, so the registry can keep the
+        counts for the next write.
+        """
+        try:
+            timestamp = datetime.now(UTC).isoformat()
+            lines: list[str] = []
+            for reason, count in losses.items():
+                marker: dict[str, str | int | None] = {
+                    "dropped": count,
+                    "reason": reason,
+                    "timestamp": timestamp,
+                    "process_id": _process_id.get(),
+                    "format_version": RECORD_FORMAT_VERSION,
+                    "llmkit_version": _installed_version(),
+                }
+                lines.append(json.dumps(marker, ensure_ascii=False) + "\n")
+            payload = "".join(lines)
+            with open(folder / INDEX_FILENAME, "a", encoding="utf-8", opener=open_private) as f:
+                _ = f.write(payload)
+        except Exception as exc:
+            level = logging.WARNING if self._index_latch.should_warn(exc) else logging.DEBUG
+            _ = report(
+                logger,
+                level,
+                "Failed to append the LLM log index's lost-record marker in %s",
+                folder,
+                exc_info=True,
+            )
             return exc
         self._index_latch.succeeded()
         return None

@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -76,6 +77,21 @@ class _OutcomeReportingLogSink(Protocol):
     """
 
     def write_with_outcome(self, record: LLMCallRecord) -> WriteOutcome: ...
+
+
+@runtime_checkable
+class _DropMarkingLogSink(Protocol):
+    """A sink that can record, in its own folder, records lost before a write.
+
+    Internal capability protocol, kept separate from
+    :class:`_OutcomeReportingLogSink` so a sink with only
+    ``write_with_outcome`` is still classified the same way.
+    :class:`LocalYamlLogSink` exposes it. The method returns ``None`` when
+    every marker was written, or the exception it swallowed (after its own
+    latched warning) when none was.
+    """
+
+    def write_drop_markers(self, folder: Path, losses: Mapping[str, int]) -> Exception | None: ...
 
 
 def _classify(sink: LogSink | None) -> SinkKind:
@@ -407,6 +423,34 @@ class WriteAttempt:
     accounted: bool = False
 
 
+def _mark_losses(sink: LogSink, health: HealthState, folder: Path) -> None:
+    """Write the installation's unmarked losses beside a record just written.
+
+    Runs on the thread that wrote the record (the delivery worker, or the
+    caller of a direct write), never on a drop path, and only after the
+    record was counted. The method is checked before the tally is taken, so
+    a sink without it leaves the counts pending. Nothing here raises an
+    :class:`Exception`: a failed marker restores the counts for the next
+    write and changes no health counter, the sink having already reported
+    it through its index latch. A ``BaseException`` restores them too, then
+    propagates.
+    """
+    if not isinstance(sink, _DropMarkingLogSink):
+        return
+    losses = health.take_unmarked_losses()
+    if not losses:
+        return
+    try:
+        error = sink.write_drop_markers(folder, losses)
+    except BaseException as exc:
+        health.restore_unmarked_losses(losses)
+        if isinstance(exc, Exception):
+            return
+        raise
+    if error is not None:
+        health.restore_unmarked_losses(losses)
+
+
 def write_installed(
     record: LLMCallRecord, installed: Installed, attempt: WriteAttempt | None = None
 ) -> Path | None:
@@ -433,6 +477,10 @@ def write_installed(
             if attempt is not None:
                 attempt.accounted = True
             _sink_latch.succeeded()
+            if outcome.path is not None:
+                # Its own containment: a marker failure must not reach the
+                # except below and count the written record as failed too.
+                _mark_losses(sink, health, outcome.path.parent)
             return outcome.path
         if isinstance(sink, _PathReturningLogSink):
             path = sink.write_returning_path(record)
