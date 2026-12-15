@@ -1,6 +1,6 @@
 # llmkit
 
-A thin, opinionated, **local-first** layer over [LiteLLM](https://github.com/BerriAI/litellm) (with [instructor](https://github.com/567-labs/instructor) for structured output). It gives an application one provider-agnostic call surface across **OpenRouter, Google AI Studio, Gemini Enterprise Agent Platform (formerly Vertex AI), Anthropic, OpenAI, DeepSeek, Cerebras, Moonshot (Kimi), Alibaba (Qwen, via QwenCloud), AWS Bedrock, and local Ollama**, with validated structured output, per-provider rate limiting (concurrency on by default; optional requests-/tokens-per-minute), **agent-readable per-call logging**, and **transient-error retries on by default** — all out of the box — plus an opt-in, host-pluggable response cache.
+A thin, opinionated, **local-first** layer over [LiteLLM](https://github.com/BerriAI/litellm) (with [instructor](https://github.com/567-labs/instructor) for structured output). It gives an application one provider-agnostic call surface across **OpenRouter, Google AI Studio, Gemini Enterprise Agent Platform (formerly Vertex AI), Anthropic, OpenAI, DeepSeek, Cerebras, Moonshot (Kimi), Alibaba (Qwen, via QwenCloud), AWS Bedrock, and local Ollama**, with validated structured output, per-provider rate limiting (concurrency on by default; optional requests-/tokens-per-minute), **agent-readable per-call logging**, and **transient-error retries on by default** — all out of the box — plus an opt-in, host-pluggable response cache. One call is not a chat completion: a [decision call](#decision-calls) asks closed questions about a text and returns each answer's probabilities, on Google AI Studio only.
 
 LiteLLM is the implementation of the HTTP providers; llmkit owns the ergonomic call surface, the structured-output mode pinning, the rate-limit policy, and the logging convention. It is **not** a gateway and does not reimplement transport — that is solved, and reimplementing it is the thing this library deliberately does not do.
 
@@ -22,6 +22,7 @@ LiteLLM is the implementation of the HTTP providers; llmkit owns the ergonomic c
   - [Reusing call options](#reusing-call-options)
   - [Per-request timeout](#per-request-timeout)
   - [Contracts as JSON-schema dicts](#contracts-as-json-schema-dicts)
+  - [Decision calls](#decision-calls)
 - [Rate limiting](#rate-limiting)
   - [Adaptive concurrency](#adaptive-concurrency)
   - [Observing backpressure](#observing-backpressure)
@@ -53,6 +54,7 @@ LiteLLM is the implementation of the HTTP providers; llmkit owns the ergonomic c
   - [instructor's in-call schema repair](#instructors-in-call-schema-repair)
   - [Re-rolling on a semantically-bad result](#re-rolling-on-a-semantically-bad-result)
 - [Testing your app with a fake transport](#testing-your-app-with-a-fake-transport)
+  - [Faking a decision call](#faking-a-decision-call)
   - [Simulating failures](#simulating-failures)
   - [What the fake does not see](#what-the-fake-does-not-see)
 - [Development](#development)
@@ -221,6 +223,8 @@ The public call surface:
 | `tool_llm_call_sync(...)` | The same call, run synchronously |
 | `tool_llm_call_stream(prompt, tools, *, feature, ...)` | Async generator yielding `TextDeltaEvent`s, ending with the completed `ToolCallResult`; retries only before the first event |
 | `tool_llm_call_stream_sync(...)` | The same stream as a plain generator, one item per `next()` |
+| `decision_llm_call(input, questions, *, feature, label=None, ...)` | Async; asks closed questions and returns each answer's probabilities (Google AI Studio only; see [Decision calls](#decision-calls)) |
+| `decision_llm_call_sync(...)` | The same call, run synchronously |
 
 `feature` and everything after it are keyword-only. `feature` is the one
 required name: it groups the call's records in the logs. A sync form takes
@@ -237,7 +241,7 @@ the async form does. Inside async code, use the async forms. A stream retries a
 transient failure only before its first item reaches you; see the
 [streaming caveat](#tuning-or-opting-out-per-call).
 
-`prompt` is typed `str | Sequence[ChatMessage]` on all call functions. A plain string becomes one user message. Buffered tool repair re-asks append the rejected round, its errors, and a user instruction to retry the tool request. The sequence form is a conversation, where `ChatMessage` is `Message | AssistantToolMessage | ToolResultMessage`:
+`prompt` is typed `str | Sequence[ChatMessage]` on all chat call functions; a decision call takes `input: str` instead. A plain string becomes one user message. Buffered tool repair re-asks append the rejected round, its errors, and a user instruction to retry the tool request. The sequence form is a conversation, where `ChatMessage` is `Message | AssistantToolMessage | ToolResultMessage`:
 
 - `llmkit.Message` — a `TypedDict` whose `role` is `"system"`, `"user"`, or `"assistant"` and whose `content` is either a string or a list of content-part dicts, the multimodal shape LiteLLM accepts (`{"type": "text", ...}`, `{"type": "image_url", ...}`), forwarded verbatim;
 - `AssistantToolMessage` — an assistant turn that requested tools, as `result.to_message()` returns it;
@@ -627,7 +631,7 @@ Both halves are pinned by tests: `tests/providers/test_gemini_tool_schema_transp
 
 ### Reusing call options
 
-The call functions (`structured_llm_call`, `structured_llm_call_sync`, `text_llm_call`, `text_llm_call_sync`, `text_llm_call_stream`, `text_llm_call_stream_sync`, `tool_llm_call`, `tool_llm_call_sync`, `tool_llm_call_stream`, and `tool_llm_call_stream_sync`) take a block of per-call keyword arguments. When a feature module makes many calls with the same settings, repeating that block at every site is noise. Build an `LLMCallOptions` once and pass it as `options=`:
+The call functions (`structured_llm_call`, `structured_llm_call_sync`, `text_llm_call`, `text_llm_call_sync`, `text_llm_call_stream`, `text_llm_call_stream_sync`, `tool_llm_call`, `tool_llm_call_sync`, `tool_llm_call_stream`, `tool_llm_call_stream_sync`, `decision_llm_call`, and `decision_llm_call_sync`) take a block of per-call keyword arguments. When a feature module makes many calls with the same settings, repeating that block at every site is noise. Build an `LLMCallOptions` once and pass it as `options=`:
 
 ```python
 from llmkit import LLMCallOptions, Provider, structured_llm_call
@@ -647,7 +651,7 @@ async def extract(prompt: str) -> RiskRegister:
     )
 ```
 
-`LLMCallOptions` is **frozen** and carries any subset of `temperature` / `model` / `max_tokens` / `reasoning_effort` / `service_tier` / `retry` / `provider` / `timeout` / `cache` / `schema_repairs`. `cache` is read by the buffered families and both forms of the text stream (see [Response cache](#response-cache)); the tool calls never read the response cache, so they ignore an options bundle's `cache` field. `schema_repairs` is read by `structured_llm_call` and its sync form only (see [instructor's in-call schema repair](#instructors-in-call-schema-repair)); the other families ignore a valid value but still reject an invalid one. That is what lets one bundle serve every call a feature module makes. Every field is optional and *unset* by default — an unset field defers to the call's keyword (and through it to the provider the call runs on), so a partially-filled `LLMCallOptions` only supplies the fields you set. Like the call keywords, `temperature` accepts `None` (`LLMCallOptions(temperature=None)`), which requests the provider's default sampling — the same as leaving it unset.
+`LLMCallOptions` is **frozen** and carries any subset of `temperature` / `model` / `max_tokens` / `reasoning_effort` / `service_tier` / `retry` / `provider` / `timeout` / `cache` / `schema_repairs`. `cache` is read by the buffered families and both forms of the text stream (see [Response cache](#response-cache)); the tool calls never read the response cache, so they ignore an options bundle's `cache` field. `schema_repairs` is read by `structured_llm_call` and its sync form only (see [instructor's in-call schema repair](#instructors-in-call-schema-repair)); the other chat families ignore a valid value but still reject an invalid one. That is what lets one bundle serve every chat call a feature module makes. A [decision call](#decision-calls) is stricter: it honours only `model`, `provider`, `retry` and `timeout`, and a bundle that sets `temperature`, `max_tokens`, `reasoning_effort`, `service_tier`, `cache` or `schema_repairs` raises `ValueError` naming the field. Every field is optional and *unset* by default — an unset field defers to the call's keyword (and through it to the provider the call runs on), so a partially-filled `LLMCallOptions` only supplies the fields you set. Like the call keywords, `temperature` accepts `None` (`LLMCallOptions(temperature=None)`), which requests the provider's default sampling — the same as leaving it unset.
 
 The bundle sets `provider` beside `model` because a model id is spelled for one route (`gemini-2.5-flash` is the Google AI Studio and Google's Agent Platform spelling), so the route and its id travel together. A member is built for each call from `GEMINI_API_KEY`, read then, so a key kept in `.env` is found; see [Switching provider per call](#switching-provider-per-call).
 
@@ -694,7 +698,7 @@ provider handling, including the refusal path below.
 
 **A refused temperature is omitted, once.** Some models accept no sampling temperature: LiteLLM refuses any value but `1` on GPT-5 models whose effective reasoning effort is not `none` (including a model whose own default effort is not `none`, such as `gpt-5-mini` with no `reasoning_effort` passed) and on Claude 5.5-era models on the Anthropic and Bedrock routes, and a provider may refuse it with an HTTP 400 of its own. On OpenRouter the refusal is a 404 instead: because every request carries `require_parameters` (see [OpenRouter: schema-honoring routing](#openrouter-schema-honoring-routing)), a model none of whose endpoints accepts a temperature answers "No endpoints found that can handle the requested parameters", with routing failed at its `Filter by Parameters` step — measured on 2026-11-03 for `temperature=0` on `openai/gpt-6-luna`. When a 400 names `temperature`, or that OpenRouter 404 arrives on a request carrying one, llmkit re-issues the same request exactly once with LiteLLM's per-call `additional_drop_params=["temperature"]` — never the process-global `litellm.drop_params` — so the call runs at the model's own sampling. The record then shows what was sent, `temperature: null`, rather than the value you asked for, and the `llmkit._litellm` logger warns the first time each model refuses, naming the model and the dropped value; later drops for that model log at DEBUG. If the re-issue fails too, the original refusal is raised. The OpenRouter 404 names no parameter, so when another one was filtered, the re-issue meets the same 404 and the original is raised after one more round trip; OpenRouter's retired-model 404 ("No endpoints found for <model>") is never re-issued. A [cache](#response-cache) hit records the temperature you asked for, because it sent nothing. One limitation: if your process sets the global `litellm.drop_params = True`, LiteLLM drops the value silently, no refusal reaches llmkit, and the record shows your value.
 
-**Gemini sampling.** llmkit requires `litellm>=1.108.0`, which removes the Gemini 3 fallback that inserted `temperature = 1.0` when none was supplied ([BerriAI/litellm#45107](https://github.com/BerriAI/litellm/pull/45107)). On both Google AI Studio and Google's Agent Platform (Vertex AI), default calls and `temperature=None` therefore leave `temperature`, `top_p`, and `top_k` out of the transformed request. llmkit never supplies `top_p` or `top_k`. An explicit temperature is passed to LiteLLM; whether it is forwarded, dropped, or refused depends on the installed LiteLLM version and model. When a refusal reaches llmkit and names `temperature`, llmkit re-issues the request once without it, as above. OpenRouter adds no temperature when none is sent.
+**Gemini sampling.** llmkit requires `litellm>=1.108.16`. LiteLLM 1.108.0 removed the Gemini 3 fallback that inserted `temperature = 1.0` when none was supplied ([BerriAI/litellm#45107](https://github.com/BerriAI/litellm/pull/45107)). On both Google AI Studio and Google's Agent Platform (Vertex AI), default calls and `temperature=None` therefore leave `temperature`, `top_p`, and `top_k` out of the transformed request. llmkit never supplies `top_p` or `top_k`. An explicit temperature is passed to LiteLLM; whether it is forwarded, dropped, or refused depends on the installed LiteLLM version and model. When a refusal reaches llmkit and names `temperature`, llmkit re-issues the request once without it, as above. OpenRouter adds no temperature when none is sent.
 
 ### Per-request timeout
 
@@ -876,6 +880,121 @@ non-strict and use local validation and repair.
 The live suite exercises a schema with `pattern` and `const` on each shipped
 provider route, including Gemini's `"json"` strategy; these cases add real calls,
 cost, and potential failures to the weekly live check.
+
+### Decision calls
+
+`decision_llm_call` asks a decision model closed questions about one input.
+The model writes no text. For each question it returns the probability of
+each possible answer. It is llmkit's one call that is not a chat completion:
+it goes through LiteLLM's decisions surface (`litellm.adecisions`), not
+`litellm.acompletion`.
+
+Questions use LiteLLM's vendor-neutral vocabulary:
+
+- `PredicateQuestion(instructions)` is a yes/no question. Its
+  `PredicateAnswer` has `probability`, the probability of yes, from 0 to 1.
+  It has no confidence: the provider returns none, and llmkit does not
+  compute one.
+- `ChoiceQuestion(instructions, choices)` picks one of 2 to 255 options. Each
+  option is a `ChoiceOption(value, description=None)` or a bare `str` or
+  `bool`. Its `ChoiceAnswer` has `choice` (the picked option's value),
+  `probabilities` (a tuple of `ChoiceProbability(value, probability)` in the
+  question's order) and `confidence` (`None` when the provider returns none).
+- `ScoreQuestion(instructions, levels)` places the input on a scale of 2 to 10
+  levels, lowest first. Each level is a `ScoreLevel(label, description=None)`
+  or a bare `str`. Its `ScoreAnswer` has `score`, a float on the levels'
+  positions (0 is the lowest level; it is not a label), `probabilities` (a
+  tuple of `ScoreProbability(value, label, probability)`, lowest first, where
+  `value` is the level's position) and `confidence`.
+
+Pass the questions as a mapping from name to question, 1 to 128 of them. The
+answers come back under the same names, in the same order.
+
+```python
+from llmkit import (
+    ChoiceQuestion,
+    LLMClientConfig,
+    PredicateAnswer,
+    PredicateQuestion,
+    Provider,
+    ScoreQuestion,
+    configure_llm_client,
+    decision_llm_call_sync,
+)
+
+# The key comes from GEMINI_API_KEY.
+configure_llm_client(LLMClientConfig(provider=Provider.GOOGLE))
+
+result = decision_llm_call_sync(
+    "My invoice was charged twice, please fix it today.",
+    {
+        "spam": PredicateQuestion("Is this message spam?"),
+        "team": ChoiceQuestion("Which team should handle it?", ["billing", "support", "sales"]),
+        "urgency": ScoreQuestion("How urgent is it?", ["low", "medium", "high"]),
+    },
+    feature="triage",
+)
+spam = result.answers["spam"]
+assert isinstance(spam, PredicateAnswer)
+print(spam.probability)       # the probability of yes
+print(result.answers["team"]) # ChoiceAnswer(choice='billing', probabilities=(...), confidence=..., type='choice')
+```
+
+`result` is a `DecisionResult`. It holds `answers` (read-only, keyed by
+question name), `usage` (a `TokenUsage`; decision models charge input tokens
+only, so `completion_tokens` is normally 0), `approximate_cost` (LiteLLM's
+estimate in USD, or `None`) and `model`. The async form,
+`await decision_llm_call(...)`, takes the same arguments.
+
+- **Google AI Studio only.** The call runs on llmkit's `GoogleProvider`,
+  including one built with a custom `base_url`. Any other provider, including
+  a subclass or a provider class you wrote, raises
+  `DecisionRouteUnsupportedError` before the call is logged, rate limited or
+  sent.
+- **Default model.** With no `model` on the call or in `options`, the call uses
+  `gemini-decision-1` (`llmkit.decisions.DEFAULT_DECISION_MODEL`). It never
+  uses the provider's configured model, which is a chat model.
+- **Settings.** The call takes `model`, `provider`, `retry` and `timeout`,
+  directly or through `options=`. It has no temperature, output length,
+  reasoning, service tier, response cache, schema repair or `on_result`. An
+  `LLMCallOptions` that sets `temperature`, `max_tokens`, `reasoning_effort`,
+  `service_tier`, `cache` or `schema_repairs` raises `ValueError`. A
+  reasoning effort or service tier configured on the provider is a chat
+  setting and is not sent.
+- **Refusals.** LiteLLM reports a refusal when the provider leaves a question
+  unanswered or answers it with the wrong kind of answer. Any refusal raises
+  `DecisionRefusedError` for the whole call. Its `refused` names the refused
+  questions; its `answers`, `usage` and `approximate_cost` carry the rest of
+  the paid attempt. It is not retried by default; list it in
+  `RetryPolicy.retry_on` to retry it. The attempt's record is an error record
+  whose `response` holds the answered questions. No refusal from Google has
+  been observed.
+- **Retries.** Transient errors are retried as on every call (see
+  [Retries](#retries)). Each attempt is its own record.
+- **Rate limits.** The call shares the Google AI Studio route's rate-limit
+  budget, adaptive limit and circuit breaker with that route's chat calls
+  (see [One budget per endpoint](#one-budget-per-endpoint)). A burst of slow
+  chat calls on the route delays decision calls too. The input tokens are
+  debited from the route's tokens-per-minute budget.
+- **No cache.** Decision calls never read or write the
+  [response cache](#response-cache).
+- **The record.** Each attempt writes one record with `schema: decision`.
+  `prompt` is the input text, `response` holds the answers keyed by question
+  name, and `questions` holds the questions asked, in the same shape LiteLLM
+  sends. The chat-only fields (`temperature`, `max_tokens`, `tools`,
+  `finish_reason` and the rest) are `null`, and `requests` is empty. See
+  [The record format is a versioned contract](#the-record-format-is-a-versioned-contract).
+
+**Measured.** On 2026-12-15 the live suite's `test_google_decision_live`
+passed against Google AI Studio at LiteLLM 1.113.5 and again at the declared
+floor, 1.108.16. Its one `decision_llm_call` asks a predicate, a three-option
+choice and a three-level score question. Both runs reported 221 input tokens,
+0 output tokens and an `approximate_cost` of 2.21e-05 USD (LiteLLM prices
+`gemini/gemini-decision-1` at 1e-07 USD per input token), returned identical
+probabilities, and took about 0.4 s of wall time. The predicate answer had no
+confidence; the choice and score answers had one. 1.108.16 is the first
+LiteLLM release that ships `GeminiDecisionsConfig`; 1.108.15 and earlier lack
+it.
 
 ## Rate limiting
 
@@ -1220,6 +1339,15 @@ line, and no long line is folded, so a phrase from a prompt can be found with
 
 `first_chunk_ms` is, for a streamed attempt, the time from the attempt's start to the first frame of any kind the provider sent, a role-only or reasoning frame included. It is measured like `duration_ms`, so it includes `queue_wait_ms`, and `first_chunk_ms - queue_wait_ms` is the provider's own time to first chunk. A stream that waited 100 seconds and then streamed for 2 reads `first_chunk_ms` near 100000 against a `duration_ms` near 102000. It is `null` on every buffered call, on a cache hit, and on a streamed attempt that received nothing, which is how a stream cut off before its first chunk reads. `temperature` is the same kind of field: a call that sent no temperature (the default, `temperature=None`, or a value the model refused and llmkit omitted) records as `null`, so a typed custom sink reading `record.temperature` must handle `None` (a `float` format spec, for instance, will raise). `tools`, `tool_calls`, and `usage` are always present. The tool lanes fill `tools` with the offered tools and `tool_calls` with the calls whose arguments parsed (a call with malformed arguments is listed under `response.invalid_calls` instead), and every other call writes `null`. On a structured call `response` is your schema's `model_dump()`, the values after validation, not the text the model sent: an alias or a validator that transforms its input makes the two differ, and `requests` does not hold the accepted answer's text either. `usage` carries `prompt_tokens`, `completion_tokens`, `total_tokens`, `cache_write_tokens` and `cached_read_tokens` as delivered by LiteLLM (each `null` when absent from normalized usage) on every lane: it is filled on each successful provider attempt (a cache hit spent no tokens and writes `null`), on a structured or text attempt whose result your `on_result` hook rejected, on a structured attempt whose answer failed validation (the tokens of the answer and of instructor's in-call repair re-asks, which are also debited to the TPM limit), and on any truncated, filtered or provider-failed attempt that reported usage; attempts that failed before a response arrived write `null`. A completed response without reported counts writes a mapping of null counts. Both streams, `text_llm_call_stream` and `tool_llm_call_stream` (and their sync forms), ask the provider for usage and fill it on every attempt that runs out, completed, truncated, filtered or failed; an abandoned stream writes `null`. The text stream's usage is measured on Google's Agent Platform, Anthropic, OpenAI, OpenRouter, Google AI Studio, DeepSeek, Cerebras, Moonshot, Alibaba and Ollama; the Bedrock measurement is still outstanding. At stream end, `approximate_cost` uses a provider-reported cost or LiteLLM's calculator over the reported token counts, including cached-token details. Unmapped models and nonlocal zero-price table placeholders record `null`; local Ollama streams record `0.0`. Pricing failures never fail the stream. `output_limit`, `partial_text` and `native_finish_reason` are always present too. `output_limit` is `null` except on a truncation in any lane, when it holds the completion's `finish_reason`, `prompt_tokens`, `completion_tokens`, `total_tokens` and `reasoning_tokens` (each `null` when not reported). `partial_text` holds unfinished, filtered or failed text, and on an attempt whose answer failed validation, the rejected answer: the structured or compose answer text, or a rejected tool round's raw arguments, joined with a newline between calls (an argument string is kept verbatim, so one that itself spans lines does too). Buffered failures keep `response=null`, while streamed failures retain the transcript already delivered: a failed text stream's `response` is the text your code received (`''` when none arrived), so on a stream `response: ''` with an `error` means the failure came before any text. `partial_text` repeats that transcript only for a truncated or filtered stream; after a transport error or a timeout mid-stream it is `null`, and `response` is where the delivered text is. `completion_tokens` may include reasoning tokens absent from the partial text, and `reasoning_tokens=0` can mean the provider did not break them out. `finish_reason` holds LiteLLM's mapped reason (`stop`, `length`, `tool_calls`, `content_filter`, ...) of the attempt's last completion on every lane, wherever one arrived: a clean answer, a truncated, filtered or provider-failed one, and one that failed validation or your `on_result` hook. It is `null` when none arrived: a degenerate response with no choices, an attempt that failed before a response, an abandoned stream and a cache hit. So an `ok` record with `finish_reason: null`, or with a reason the call did not expect (`tool_calls` on a text call), is an answer the provider did not finish normally. `native_finish_reason` holds the provider's original reason wherever LiteLLM delivered it; `null` does not prove the provider omitted it. These fields stay outside `index.jsonl`: find failed attempts there by `error`, then open their YAML files. Truncation diagnostics are also on `OutputLimitError.diagnostics`; failed or filtered text and reasons are on `FinishReasonError`. Both errors carry the attempt's `usage` and `approximate_cost`. After a structured repair, `output_limit` describes the truncated send alone, while `usage` and `approximate_cost` total the attempt. `cache_hit` is `true` when the [response cache](#response-cache) supplied the attempt's answer instead of a provider, and `source_call_id` then names the paid call whose stored answer it read (`null` otherwise); `index.jsonl` carries `cache_hit` but not `source_call_id`. A stored answer your `on_result` hook rejects is such an attempt too: an `ERROR` record with `cache_hit: true`, whose `error` is the exception your hook raised, followed by the live attempt numbered after it. `transport` is `provider` for an attempt a real provider answered and `fake` when an [`llmkit.testing`](#testing-your-app-with-a-fake-transport) fake was installed, cache hits included, so a test run's records never pass for provider calls in a shared folder; it is in the YAML body after `provider` and on the `index.jsonl` line. `run_id` is the *outer* scope `call_id` does not give you — see below — and is `null` unless you set one.
 
+`questions` holds the questions a [decision call](#decision-calls) asked, as a
+list in question order, each with its `type` (`predicate`, `choice` or
+`score`), `name`, `instructions`, and its `choices` or `levels`; an optional
+description appears only when set. It is the last key of the YAML body and is
+not on the `index.jsonl` line. It is `null` on every chat call. A decision
+record's `schema` is `decision`, its `prompt` is the input text, and its
+`response` maps each answered question's name to its answer. The key was added
+under the growth rules above, so `format_version` stays `1`.
+
 `error` is `"<ExceptionType>: <message>"` for a failed attempt (the bare type name when the exception has no message) and `null` for a clean one. A cancellation that reaches a buffered call, stream attempt or cache replay records `CancelledError`, including any message. For example, your own `asyncio.timeout` can cancel a stream while you await the next item. Closing an incomplete stream between items records `STREAM_ABANDONED_ERROR`, even if your task was cancelled while processing a chunk and cleanup closed the stream. Both paths keep the transcript already delivered.
 
 A `KeyboardInterrupt` or `SystemExit` raised inside a streamed attempt, or inside a streamed cache-hit replay, is recorded in the same `error` format, for example `KeyboardInterrupt`, and then raised to you. When your schema's `model_dump()` raises (a custom serializer), the structured or compose answer is still returned and `response` records `{unserializable: <TypeName>, repr: <the first 500 characters of repr()>}` for your schema instance on both lanes (without `repr` when `repr()` raises too) and a warning is logged, so an answer that existed never reads as `null`. An attempt cut off by its [`timeout`](#per-request-timeout) records `TimeoutError: no provider response within <n>s` on every lane (a structured attempt raises it inside instructor's `InstructorRetryException`, but its record names the `TimeoutError` itself, as it does any transport error).
@@ -1245,7 +1373,7 @@ A partial sum does not estimate missing counts.
 
 Interpret the counts against the **normalized `prompt_tokens` in the same
 record**, not a raw provider input count. The following describes the shipped
-routes and the source-inspected normalization in LiteLLM 1.108.0 (the declared
+routes and the source-inspected normalization in LiteLLM 1.108.0 (the former
 floor) and 1.113.1; it does not establish that every
 model reports every counter or that a request used caching. Custom endpoints
 and partner-model routes can have different reporting conventions.
@@ -1385,7 +1513,7 @@ Managed call logging sends sink I/O to one dedicated daemon thread, including ca
 
 ### Capturing call records
 
-Every call function (`structured_llm_call`, `structured_llm_call_sync`, `text_llm_call`, `text_llm_call_sync`, `text_llm_call_stream`, `text_llm_call_stream_sync`, `tool_llm_call`, `tool_llm_call_sync`, `tool_llm_call_stream`, and `tool_llm_call_stream_sync`) builds an `LLMCallRecord` and submits it for managed delivery to the configured log sink. A higher-level orchestrator that needs to cross-reference those calls — to total approximate cost, attribute spend per feature, or weave per-call traces — has two additive capture primitives, neither of which requires authoring a sink.
+Every call function (`structured_llm_call`, `structured_llm_call_sync`, `text_llm_call`, `text_llm_call_sync`, `text_llm_call_stream`, `text_llm_call_stream_sync`, `tool_llm_call`, `tool_llm_call_sync`, `tool_llm_call_stream`, `tool_llm_call_stream_sync`, `decision_llm_call`, and `decision_llm_call_sync`) builds an `LLMCallRecord` and submits it for managed delivery to the configured log sink. A higher-level orchestrator that needs to cross-reference those calls — to total approximate cost, attribute spend per feature, or weave per-call traces — has two additive capture primitives, neither of which requires authoring a sink.
 
 **`capture_llm_records()` — records (cost / metadata).** Wrap a scope to receive the `LLMCallRecord` for every call made inside it. Each record carries `approximate_cost` (a best-effort USD estimate, `None` when the provider doesn't report it), the resolved `model`/`provider`, `duration_ms`, `error`, and the rest — so a host gets cost and metadata without writing a custom sink. Capture is sink-independent: it works even with logging disabled (`configure_llm_logging(None)`), and crosses the `run_sync` sync bridge, so `structured_llm_call_sync` is captured exactly like the async path. One record is appended per attempt (retries each produce their own), before admission and before the call returns or propagates an error. Full or unavailable delivery preserves record capture. Delivery workers never append to these capture lists after return.
 
@@ -1749,7 +1877,7 @@ configure_llm_cache(my_store, timeout=0.25)                # seconds per store r
 `InMemoryLLMCache(max_entries=...)` requires a positive non-bool integer;
 invalid values raise `ValueError` before cache state is initialized.
 
-The cache is read by `structured_llm_call`, `text_llm_call` and their sync wrappers, and by `text_llm_call_stream` and its sync form; the tool families do not read it. A streamed and a buffered text request for the same prompt are the same request, so either one answers the other. With no cache configured — the default — nothing changes: every request is byte-identical to one sent before this feature existed.
+The cache is read by `structured_llm_call`, `text_llm_call` and their sync wrappers, and by `text_llm_call_stream` and its sync form; the tool families and decision calls do not read it. A streamed and a buffered text request for the same prompt are the same request, so either one answers the other. With no cache configured — the default — nothing changes: every request is byte-identical to one sent before this feature existed.
 
 What a configured cache does on each call that reads it:
 
@@ -2138,7 +2266,7 @@ Two portable values are translated per route. **`"disable"`** means thinking off
 - **OpenAI.** `"disable"` omits the reasoning parameter for known non-reasoning models (including the default `gpt-4.1-mini`) and sends `"none"` where model capabilities establish support (for example, `gpt-5.1`). If the model cannot disable reasoning or its capabilities are unknown, it raises. `"lowest"` follows the same capability lookup; where off is unsupported it sends `"minimal"` or `"low"` when the model's metadata flags one (for example, `"minimal"` on `gpt-5`), and it raises everywhere else `"disable"` raises, so nothing is sent blind. For unknown capabilities, choose a provider-native effort value explicitly. Other OpenAI effort values pass through without capability lookup.
 - **Cerebras.** `"disable"` sends `"none"`, and raises on gpt-oss models (including the default `gpt-oss-120b`), which cannot turn reasoning off; `"lowest"` sends `"low"` on gpt-oss and `"none"` elsewhere. Reasoning tokens count against `max_tokens` on both served models.
 - **DeepSeek.** Both values send `"none"`, which turns thinking off on `deepseek-chat` and `deepseek-reasoner` alike.
-- **Moonshot.** Both values send `"none"` on models LiteLLM marks as reasoning (including the default `kimi-k3.1-pro`), which turns thinking off. Moonshot accepts a literal `"disable"` but keeps thinking, so llmkit never forwards it unchanged. LiteLLM refuses `reasoning_effort` on any other Moonshot model before sending, so on a model its metadata lists without reasoning (the `moonshot-v1` family) both values send nothing, since that model does not think, and on a model the metadata does not list they raise. The default is listed in the map LiteLLM fetches at import and in the one bundled from LiteLLM 1.109.1, but not in the maps bundled with 1.104.0, 1.106.6 or the new 1.108.0 floor (the latter checked offline on 2026-12-04), so on those releases with no network or `LITELLM_LOCAL_MODEL_COST_MAP=True` LiteLLM refuses any `reasoning_effort` on the default and both portable values raise. Other values pass through; `"minimal"`, `"low"`, `"medium"`, `"high"` and `"max"` were accepted.
+- **Moonshot.** Both values send `"none"` on models LiteLLM marks as reasoning (including the default `kimi-k3.1-pro`), which turns thinking off. Moonshot accepts a literal `"disable"` but keeps thinking, so llmkit never forwards it unchanged. LiteLLM refuses `reasoning_effort` on any other Moonshot model before sending, so on a model its metadata lists without reasoning (the `moonshot-v1` family) both values send nothing, since that model does not think, and on a model the metadata does not list they raise. The default is listed in the map LiteLLM fetches at import and in the one bundled from LiteLLM 1.109.1, but not in the maps bundled with 1.104.0, 1.106.6, 1.108.0 (checked offline on 2026-12-04) or the 1.108.16 floor (checked offline on 2026-12-15), so on those releases with no network or `LITELLM_LOCAL_MODEL_COST_MAP=True` LiteLLM refuses any `reasoning_effort` on the default and both portable values raise. Other values pass through; `"minimal"`, `"low"`, `"medium"`, `"high"` and `"max"` were accepted.
 - **Alibaba.** Both values send `"none"`, which turns thinking off. QwenCloud accepts `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"` and `"xhigh"` and rejects anything else with a 400, a literal `"disable"` and `"max"` included; other values pass through for QwenCloud to accept or reject.
 - **Ollama.** `"disable"` raises on gpt-oss models, which cannot turn reasoning off; on every other model llmkit sends the server's off control (`think: false`). The server is the authority there, and a model that cannot stop thinking may ignore it: `deepseek-r1:8b` returned reasoning with `think: false` (measured 2026-11-02). `"lowest"` sends `"low"` on gpt-oss and the off control elsewhere.
 - **Third-party providers** that do not override `reasoning_kwargs` are not made strict: `"disable"` reaches LiteLLM unchanged, and `"lowest"` is sent as `"disable"`.
@@ -2179,7 +2307,7 @@ Each provider either forwards the value as written, translates it into its own r
 - **OpenAI and Bedrock decide per model.** llmkit forwards the portable names without checking the model, and a model that does not offer the tier answers with a 400. On OpenAI, `gpt-4.1-mini` accepted `"default"`, `"priority"` and `"auto"` and reported the tier it served (`"auto"` was served as `default`), but refused `"flex"` with a 400 (`Invalid service_tier argument`) that `gpt-5-mini` accepted and served as `flex`; a made-up name got a 400 listing OpenAI's own names. On Bedrock, Claude Haiku 4.5 accepted `"default"` and served it, and refused `"flex"` and `"priority"` with a 400 (`The provided service tier is not supported for this model`). On Bedrock, any other value is refused because LiteLLM sends `"auto"` as `"default"` and drops any other name without a word. Only LiteLLM's Converse route sends a tier: a model LiteLLM sends through its invoke route (older Mistral, Titan and Cohere ids, or an explicit `invoke/` id) is refused, because LiteLLM would refuse the argument there or, under a global `litellm.drop_params`, drop it.
 - **OpenRouter forwards and reports the tier it served, which may differ from the one asked for.** On `google/gemini-3.1-flash-lite`, `"default"`, `"flex"` and `"priority"` were honoured and reported; `"auto"` and a made-up name were accepted and reported as `default`. On `openai/gpt-4.1-mini`, every value was accepted and reported as `default`.
 - **DeepSeek accepted every value and reports no served tier**, so whether it honours one is not confirmed. **Moonshot and Alibaba** forward the value through LiteLLM unchanged, but have not been measured against the live API.
-- **Anthropic's `"priority"` is fast mode, not Priority Tier.** Fast mode is a premium-priced, faster output lane on the Claude Opus models LiteLLM's model table marks `supports_speed` (an exact entry, such as `claude-opus-5-5` or `claude-opus-4-6`); on any other model, including the default `claude-sonnet-4-6`, `"priority"` is refused. Anthropic's Priority Tier, committed capacity bought in advance, is a different product, reached with Anthropic's own `"auto"`. `claude-opus-5-5` with fast mode was accepted and reported `fast`; `claude-sonnet-4-6` accepted `"auto"`, `"standard_only"` and `"default"` and reported `standard`. Anthropic has no flex tier. LiteLLM releases before the one that lists `service_tier` among the Anthropic route's parameters (including the former floor, 1.104.0) refuse the argument on this route, so llmkit refuses `"default"`, `"auto"` and `"standard_only"` there and names the upgrade; fast mode was also supported at that former floor. An offline capability probe on 2026-12-04 confirms the new 1.108.0 floor lists `service_tier` for the Anthropic route.
+- **Anthropic's `"priority"` is fast mode, not Priority Tier.** Fast mode is a premium-priced, faster output lane on the Claude Opus models LiteLLM's model table marks `supports_speed` (an exact entry, such as `claude-opus-5-5` or `claude-opus-4-6`); on any other model, including the default `claude-sonnet-4-6`, `"priority"` is refused. Anthropic's Priority Tier, committed capacity bought in advance, is a different product, reached with Anthropic's own `"auto"`. `claude-opus-5-5` with fast mode was accepted and reported `fast`; `claude-sonnet-4-6` accepted `"auto"`, `"standard_only"` and `"default"` and reported `standard`. Anthropic has no flex tier. LiteLLM releases before the one that lists `service_tier` among the Anthropic route's parameters (including the former floor, 1.104.0) refuse the argument on this route, so llmkit refuses `"default"`, `"auto"` and `"standard_only"` there and names the upgrade; fast mode was also supported at that former floor. An offline capability probe on 2026-12-04 confirmed that 1.108.0 lists `service_tier` for the Anthropic route, and the same probe on 2026-12-15 confirms it for the 1.108.16 floor.
 - **Vertex takes `"priority"`, `"flex"` and `"default"` on Gemini models, from LiteLLM 1.112.0.** That release is the first to send `"priority"` and `"flex"` to Vertex as the `X-Vertex-AI-LLM-Shared-Request-Type` request header; it sends `"default"` as a request with no tier. Measured live on 2026-12-15 at LiteLLM 1.113.5 on `gemini-3.1-flash-lite`, buffered and streamed: `"priority"` was served and reported as `priority`, and `"default"` was served and reported as `default`. Whether flex is offered depends on the location: in `global` `"flex"` was served and reported as `flex`, and in `us` Vertex answered it with a 400 (`Flex API is not supported for project: … or selected region.`), which llmkit does not check for and passes on to you. On Vertex `"default"` means the lane the project gets for an ordinary request; whether a project with Provisioned Throughput serves it from that capacity is not measured, and LiteLLM reports any traffic type other than priority and flex as `default`. A direct LiteLLM call at 1.112.0, streamed in `us` the same day, was also served and reported as `priority`. LiteLLM prices Vertex Gemini by tier, so a priority or flex call's `approximate_cost` is at that tier's rate; at LiteLLM 1.112.0 and 1.113.5 a streamed call's usage carried that tier-priced cost (measured 2026-12-15). Refused before sending: every value under a LiteLLM older than 1.112.0, which sends the tier in the request body in a form Vertex answered with a 400 (`Invalid value at 'service_tier'`, measured 2026-11-17), with a message naming 1.112.0 as the release to upgrade to; every value on a model LiteLLM does not send through its Gemini transform (partner models such as Claude, on which LiteLLM refuses the argument, and Gemma, Model Garden and legacy ids, which are unmeasured) and on a tuned Gemini endpoint (`gemini/<endpoint id>`, also unmeasured); and any other value, because LiteLLM drops `"auto"` and `"unspecified"` without a word, sends `"standard"` and `"standard_only"` with no tier, and refuses any other name.
 - **Google AI Studio refuses `"auto"`** because LiteLLM sends it as `"priority"`, a paid tier you did not name. `"default"`, `"flex"` and `"priority"` were honoured and reported; a made-up name got a 400. LiteLLM lower-cases the value on the wire, which is not a different tier; the record keeps what you wrote.
 - **Cerebras and Ollama take no tier**; LiteLLM refuses the argument on both routes.
@@ -2442,7 +2570,7 @@ one attempt.
 
 ### Automatic retries, on by default
 
-Every call function (`structured_llm_call`, `structured_llm_call_sync`, `text_llm_call`, `text_llm_call_sync`, `text_llm_call_stream`, `text_llm_call_stream_sync`, `tool_llm_call`, `tool_llm_call_sync`, `tool_llm_call_stream`, `tool_llm_call_stream_sync`) retries transient provider errors on its own. **`RetryPolicy.max_attempts` is the total ceiling on outer attempts, including the first: three by default, and `1` means no outer retry.** Every attempt counts, whatever failed. Validation failures have an additional, smaller allowance inside that ceiling:
+Every call function (`structured_llm_call`, `structured_llm_call_sync`, `text_llm_call`, `text_llm_call_sync`, `text_llm_call_stream`, `text_llm_call_stream_sync`, `tool_llm_call`, `tool_llm_call_sync`, `tool_llm_call_stream`, `tool_llm_call_stream_sync`, `decision_llm_call`, `decision_llm_call_sync`) retries transient provider errors on its own. **`RetryPolicy.max_attempts` is the total ceiling on outer attempts, including the first: three by default, and `1` means no outer retry.** Every attempt counts, whatever failed. Validation failures have an additional, smaller allowance inside that ceiling:
 
 - **Transport errors** (`LLM_TRANSPORT_ERRORS`: curated rate-limit, transient server, network and timeout classes, plus `ProviderFailureError` for demonstrated native failure reasons) may retry while the overall ceiling permits. A timed-out request gets a fresh per-request `timeout` on the next attempt. This is class-based classification, not a promise to retry every HTTP 5xx error.
 - **Schema-validation errors** (`LLM_SCHEMA_ERRORS`: llmkit's `StructuredOutputError`, pydantic `ValidationError`, instructor `InstructorRetryException`) may cause at most `validation_max_attempts - 1` retries, **one by default**. Those retries still fit inside `max_attempts`; a transport error between validation failures does not reset the allowance. The retry layer unwraps instructor errors before classifying them: a wrapped transport error does not consume the validation allowance, and a wrapped permanent error such as 401/400/403 fails immediately.
@@ -2451,7 +2579,7 @@ Every call function (`structured_llm_call`, `structured_llm_call_sync`, `text_ll
 - **Content filters** (`LLM_CONTENT_FILTER_ERRORS`: `ContentFilterError`) get **zero budget** by default. The error carries the mapped and native reason, filtered text, model and reported usage; an explicit `retry_on` naming it opts into retries.
 - **Backpressure** (`LLM_BACKPRESSURE_ERRORS`: llmkit's own `CircuitOpenError`, raised by the opt-in [circuit breaker](#circuit-breaker)) also gets **zero budget**: re-asking a circuit already known to be open is doomed by construction.
 
-The output-limit, content-filter and backpressure subsets are fail-fast *defaults*, not prohibitions: a caller that genuinely wants the retry opts back in by listing `OutputLimitError`, `ContentFilterError` or `CircuitOpenError` explicitly in a `retry_on`. Programming errors (e.g. `TypeError`) are outside the recoverable set and propagate immediately, never retried. So do the permanent configuration errors llmkit raises before sending anything, such as `ReasoningEffortUnsupportedError` for a reasoning setting the model cannot honour and `ServiceTierUnsupportedError` for a [service tier](#service-tier) the route cannot honour or one found in a provider's `completion_kwargs()`; they are in no `LLM_*_ERRORS` tuple, and retrying cannot make a route accept the setting. Each attempt is its own logged call, so `data/llm-logs/` shows one record per attempt.
+The output-limit, content-filter and backpressure subsets are fail-fast *defaults*, not prohibitions: a caller that genuinely wants the retry opts back in by listing `OutputLimitError`, `ContentFilterError` or `CircuitOpenError` explicitly in a `retry_on`. Programming errors (e.g. `TypeError`) are outside the recoverable set and propagate immediately, never retried. So do the permanent configuration errors llmkit raises before sending anything, such as `ReasoningEffortUnsupportedError` for a reasoning setting the model cannot honour and `ServiceTierUnsupportedError` for a [service tier](#service-tier) the route cannot honour or one found in a provider's `completion_kwargs()`, and `DecisionRouteUnsupportedError` for a decision call on a route that does not serve decisions; they are in no `LLM_*_ERRORS` tuple, and retrying cannot make a route accept the setting. A decision call's `DecisionRefusedError` is in no tuple either, so the default policy does not retry it; a `retry_on` that lists it opts in (see [Decision calls](#decision-calls)). Each attempt is its own logged call, so `data/llm-logs/` shows one record per attempt.
 
 **An attempt is not a provider-request or spending cap.** Instructor may issue
 `schema_repairs` schema-repair requests within a structured attempt (one by
@@ -2590,7 +2718,7 @@ The hook runs inside the call, on the event loop the call runs on, so keep it qu
 
 ## Testing your app with a fake transport
 
-`llmkit.testing` lets your own tests answer llmkit's calls without a provider. Install a fake, and every call made while it is in place reaches the fake instead of the network. Everything around the provider round trip still runs: option merging, the response cache, the rate limiter and circuit breaker, retries, schema parsing and in-call repair, tool-argument parsing, and the call log.
+`llmkit.testing` lets your own tests answer llmkit's calls without a provider. Install a fake, and every call made while it is in place reaches the fake instead of the network. Decision calls have their own fake; see [Faking a decision call](#faking-a-decision-call). Everything around the provider round trip still runs: option merging, the response cache, the rate limiter and circuit breaker, retries, schema parsing and in-call repair, tool-argument parsing, and the call log.
 
 ```python
 from llmkit import LLMClientConfig, Provider, configure_llm_client
@@ -2631,6 +2759,39 @@ nested data immutable.
 A `Reply` answers every kind. `Reply.text(...)` gives text, and `Reply.json(model_instance)` gives the instance's JSON (`model_dump_json(by_alias=True)`). That is a re-serialization, so a model whose dump cannot be read back (computed fields with `extra="forbid"`, a serialization-only alias, an excluded required field) or whose validator transforms its input does not give back the same answer; send the JSON the model would send with `Reply.text`. `Reply(no_choice=True)` answers a buffered call with a response that has no choices, which a structured call, and a tool call with `output_schema=`, raises as `StructuredOutputError`; a text call and a plain tool call treat it as an empty answer. Raw JSON and raw tool arguments (`FakeToolCall("add", '{"left": 1')`) run the real parsing, repair and malformed-call handling. A streaming call splits the text into word-sized deltas, or uses `chunks=[...]` when you give them, then delivers the tool calls; `usage` and `cost` are reported like a provider's. `finish_reason` is the mapped value and defaults to `"tool_calls"` or `"stop"`; `native_finish_reason` is the provider's own value where the route delivers it, and `service_tier` the tier the provider reports serving, which the call record keeps as `served_service_tier` (a stream reports it on its final frame). The fake sits after LiteLLM normalization and accepts these separately. `"length"` raises `OutputLimitError` in every lane, `"content_filter"` raises `ContentFilterError`, and a demonstrated native failure beside `"stop"` raises `ProviderFailureError`. Streams deliver their chunks before raising; tool streams yield no terminal result. `no_choice=True` rejects `native_finish_reason` and `service_tier`.
 
 The installed fake is **process-wide**: it reaches the sync wrappers and threads your application starts itself, such as a web server under test, and concurrent tests in one process share it. Nested installs stack, and leaving a block restores the one before. With no fake installed, the real transport runs.
+
+### Faking a decision call
+
+A [decision call](#decision-calls) reaches a separate function passed as
+`decide=`. It receives a frozen `DecisionRequest` and returns a
+`DecisionReply`:
+
+```python
+from llmkit import PredicateAnswer, TokenUsage
+from llmkit.testing import REFUSED, DecisionReply, DecisionRequest, install
+
+def decide(request: DecisionRequest) -> DecisionReply:
+    if request.feature == "refusal-test":
+        return DecisionReply({"spam": REFUSED})
+    return DecisionReply({"spam": PredicateAnswer(probability=0.97)}, usage=TokenUsage(120, 0, 120))
+
+with install(decide=decide) as transport:   # or install(fake, decide=decide)
+    run_the_app()
+print(transport.decision_requests)            # every decision request the fake answered
+```
+
+A `DecisionRequest` carries `feature`, `label`, `call_id`, `attempt`, `input`,
+`questions` (keyed by name), the routed `model` (`"gemini/gemini-decision-1"`
+by default), `provider`, `timeout`, and `kind`, always `"decision"`. A
+`DecisionReply` maps question names to a `PredicateAnswer`, `ChoiceAnswer`,
+`ScoreAnswer` or `REFUSED`. A question the reply leaves out, or answers with the
+wrong kind of answer, is refused too, as LiteLLM refuses it; a name the request
+did not ask raises `ValueError`. `usage`, `cost` and `delay` work as on `Reply`,
+and the failure helpers below can be raised from `decide=` as well. A
+`decide=` function alone fakes only decision calls; a chat call made under it
+raises `TypeError`, and so does a decision call made under a fake with no
+`decide=`. The route check still runs, so configure `Provider.GOOGLE` with a
+placeholder `GEMINI_API_KEY`.
 
 ### Simulating failures
 

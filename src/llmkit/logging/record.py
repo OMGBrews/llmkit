@@ -51,8 +51,11 @@ class LLMCallRecord:
     structured call; the literal ``"text"`` / ``"stream"`` for a buffered or
     streamed plain-text call; and ``"tools"`` / ``"tools-stream"`` for a
     buffered or streamed tool turn (``"tools+<Name>"`` when a compose schema
-    was supplied). Nothing branches on the value — it is a grep key. ``response`` is the Pydantic-dumped result,
-    the accumulated text, or ``None``.
+    was supplied), and ``"decision"`` for a decision call. Nothing branches on
+    the value — it is a grep key. ``response`` is the Pydantic-dumped result,
+    the accumulated text, the decision answers keyed by question name, or
+    ``None``. A decision call's ``model`` is the decision default
+    (``gemini-decision-1``) unless the caller passed one.
 
     ``prompt`` is the unchanged original caller input snapshotted at first
     execution, before cache and rate-limit waits. Every call family uses this
@@ -275,3 +278,4 @@ class LLMCallRecord:
     requests: list[RequestSnapshot] = field(default_factory=list)
     transport: str | None = None
     finish_reason: str | None = None
+    questions: list[dict[str, object]] | None = None

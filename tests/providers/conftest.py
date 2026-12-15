@@ -26,7 +26,8 @@ def _ollama_and_defaults() -> Iterator[None]:
 #: Moonshot models whose LiteLLM listing differs between the maps a run can load.
 #: ``kimi-k3.1-pro`` (the default) is in LiteLLM's remote cost map and in the map
 #: bundled from 1.109.1, but not in the maps bundled with 1.104.0 (the then-floor),
-#: 1.106.6 or 1.108.0 (checked 2026-12-04). With no network or
+#: 1.106.6, 1.108.0 (checked 2026-12-04) or the 1.108.16 floor (checked 2026-12-15,
+#: ``get_model_info`` with ``LITELLM_LOCAL_MODEL_COST_MAP=True``). With no network or
 #: ``LITELLM_LOCAL_MODEL_COST_MAP=True`` it is unlisted there. Models listed the same way in every map (``kimi-k2.6``,
 #: ``moonshot-v1-8k``) are left to the real lookup.
 _MOONSHOT_DEFAULT = "kimi-k3.1-pro"
@@ -54,7 +55,7 @@ def moonshot_default_listed(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def moonshot_default_unlisted(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make LiteLLM's lookup fail, as the 1.108.0 floor's bundled map does."""
+    """Make LiteLLM's lookup fail, as the 1.108.16 floor's bundled map does."""
     import litellm
 
     real = litellm.get_model_info

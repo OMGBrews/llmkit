@@ -90,6 +90,7 @@ YAML_KEYS: tuple[str, ...] = (
     "response",
     "prompt",
     "requests",
+    "questions",
 )
 
 #: The ``index.jsonl`` line keys, in ``LocalYamlLogSink._append_index`` order.

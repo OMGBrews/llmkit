@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "omg-llmkit"
 dynamic = ["version"]
-description = "A thin, opinionated, local-first structured-output + logging layer over LiteLLM"
+description = "A thin, opinionated, local-first structured-output, decision and logging layer over LiteLLM"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
@@ -24,7 +24,12 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    # 1.108.0 removes Gemini 3 absent-temperature injection (#45107).
+    # 1.108.16 is the floor: it is the first release that ships
+    # GeminiDecisionsConfig (litellm/llms/gemini/decisions/transformation.py),
+    # which decision_llm_call needs on Google AI Studio. 1.108.15 and earlier
+    # lack it, by wheel contents.
+    #
+    # 1.108.0 removed Gemini 3 absent-temperature injection (#45107).
     # tests/providers/test_gemini_sampling.py covers both real body transforms.
     # 1.104.0 was the first release whose `_is_gemini_3_or_newer` counts every
     # Gemini generation after 2.x (not only names containing "gemini-3"), so a
@@ -35,12 +40,13 @@ dependencies = [
     # 1.108.0-1.108.3 still import `mcp` on tool requests unless the private
     # `_skip_mcp_handler` switch is set (#46045, fixed by #45961 in 1.108.4).
     # llmkit's `_acompletion` funnel sets it for its function tools, which
-    # need no MCP gateway. Keep the bypass while the floor admits those
-    # releases, rather than installing LiteLLM's unused web-server extras.
-    # tests/packaging/test_litellm_mcp_handler.py exercises buffered and
-    # streaming requests in fresh processes with `mcp` unimportable, at the
-    # floor and in CI's weekly highest-version resolution.
-    "litellm>=1.108.0",
+    # need no MCP gateway. The 1.108.16 floor no longer admits those
+    # releases; removing the bypass is a separate cleanup.
+    # tests/packaging/test_litellm_mcp_handler.py runs buffered and streaming
+    # requests in fresh processes with `mcp` unimportable, so a regression in
+    # any admitted release (floor or CI's weekly highest-version resolution)
+    # still fails it.
+    "litellm>=1.108.16",
     # instructor's `from_litellm` validates the provider mode pins against its
     # LiteLLM mode registry at client construction (1.15.3 removed the
     # non-core modes from that registry, which broke three providers with
@@ -62,7 +68,7 @@ dependencies = [
     # Keep fresh resolutions on the supported major until that migration
     # is implemented and verified, including real provider error metadata.
     "openai>=2.20.0,<3",
-    # 2.11.0 is the lowest pydantic that litellm>=1.108.0 allows below Python
+    # 2.11.0 is the lowest pydantic that litellm>=1.108.16 allows below Python
     # 3.14, so it is the lowest version the CI floors job (Python 3.12) can
     # install and test; llmkit itself needs nothing newer. On 3.14 litellm
     # requires >=2.12.0 itself, and the resolver applies that without a marker

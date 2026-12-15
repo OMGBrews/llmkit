@@ -23,6 +23,7 @@ async form does. Two properties keep that true, and this module pins both:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import typing
 from collections.abc import AsyncGenerator, Callable, Coroutine, Generator, Iterator
@@ -30,10 +31,25 @@ from typing import TypeVar, cast
 
 import pytest
 
-from llmkit import calls, capture_llm_records, retry_progress_callback
+from llmkit import (
+    PredicateAnswer,
+    PredicateQuestion,
+    calls,
+    capture_llm_records,
+    retry_progress_callback,
+)
+from llmkit.providers import GoogleProvider
 from llmkit.retry import RetryPolicy
 from llmkit.sync import run_sync
-from llmkit.testing import FakeToolCall, Reply, TransportRequest, install, rate_limit_error
+from llmkit.testing import (
+    DecisionReply,
+    DecisionRequest,
+    FakeToolCall,
+    Reply,
+    TransportRequest,
+    install,
+    rate_limit_error,
+)
 from llmkit.tools import ToolDefinition
 from tests._support import OkSchema, ollama_call_defaults
 
@@ -79,7 +95,7 @@ def test_every_async_call_has_a_sync_form() -> None:
     paired = {base for base, _ in _sync_pairs()}
     assert paired <= async_names, "a *_sync function has no async twin"
     assert async_names == paired, "an async call function has no *_sync form"
-    assert {"text_llm_call_stream", "tool_llm_call_stream"} <= paired
+    assert {"text_llm_call_stream", "tool_llm_call_stream", "decision_llm_call"} <= paired
 
 
 def _shape(fn: _Fn, *, as_sync: bool = False) -> tuple[object, ...]:
@@ -176,12 +192,25 @@ def _tool_stream() -> object:
     return list(calls.tool_llm_call_stream_sync("hi", _TOOLS, feature="parity", retry=_NO_BACKOFF))
 
 
+# A decision call runs on Google AI Studio only; a per-call provider needs no
+# registration, and its placeholder key never leaves the process.
+_GOOGLE = GoogleProvider(api_key="k")
+_QUESTIONS = {"ok": PredicateQuestion("Is it ok?")}
+
+
+def _decision() -> object:
+    return calls.decision_llm_call_sync(
+        "hi", _QUESTIONS, feature="parity", provider=_GOOGLE, retry=_NO_BACKOFF
+    )
+
+
 _LANES: dict[str, _Lane] = {
     "structured": _structured,
     "text": _text,
     "tool": _tool,
     "text_stream": _text_stream,
     "tool_stream": _tool_stream,
+    "decision": _decision,
 }
 
 
@@ -191,6 +220,11 @@ def _answer(request: TransportRequest) -> Reply:
     if request.kind in ("tool", "tool_stream"):
         return Reply(tool_calls=[FakeToolCall("lookup", {})])
     return Reply.text("hello")
+
+
+def _decide_answer(request: DecisionRequest) -> DecisionReply:
+    del request
+    return DecisionReply({"ok": PredicateAnswer(probability=0.9)})
 
 
 async def _loop_id() -> int:
@@ -207,16 +241,25 @@ def _check_sync_lane_drives_async_path(lane: _Lane) -> None:
             raise rate_limit_error()
         return _answer(request)
 
+    def decide(request: DecisionRequest) -> DecisionReply:
+        loops.append(id(asyncio.get_running_loop()))
+        if request.attempt == 1:
+            raise rate_limit_error()
+        return _decide_answer(request)
+
     def on_progress(*, label: str, attempt: int, max_attempts: int, error: BaseException) -> None:
         del label, max_attempts, error
         progress.append(attempt)
 
-    with install(fake) as transport:
+    with install(fake, decide=decide) as transport:
         with capture_llm_records() as records, retry_progress_callback(on_progress):
             result = lane()
 
     assert result, "the lane produced nothing"
-    assert [r.attempt for r in transport.requests] == [1, 2], "the retry did not run"
+    attempts = [r.attempt for r in transport.requests] + [
+        r.attempt for r in transport.decision_requests
+    ]
+    assert attempts == [1, 2], "the retry did not run"
     assert [r.attempt for r in records] == [1, 2], "each attempt is captured"
     assert records[0].error is not None and records[1].error is None
     assert progress == [1], "the retry progress callback crossed the bridge"
@@ -251,6 +294,21 @@ def test_a_bridge_that_bypasses_the_persistent_loop_fails(
     monkeypatch.setattr(text_module, "run_sync", fresh_loop)
     with pytest.raises(AssertionError, match="persistent loop"):
         _check_sync_lane_drives_async_path(_text)
+
+
+def test_a_decision_bridge_that_bypasses_the_persistent_loop_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same break in the decision module: its lane sees it too."""
+
+    def fresh_loop(coro: Coroutine[object, object, object], **_: object) -> object:
+        return asyncio.run(coro)
+
+    import llmkit.calls.decision as decision_module
+
+    monkeypatch.setattr(decision_module, "run_sync", fresh_loop)
+    with pytest.raises(AssertionError, match="persistent loop"):
+        _check_sync_lane_drives_async_path(_decision)
 
 
 def test_a_stream_bridge_that_bypasses_the_persistent_loop_fails(
@@ -293,7 +351,10 @@ def test_sync_form_adds_no_whole_call_ceiling(lane: str, monkeypatch: pytest.Mon
             delay=0.3,
         )
 
-    with install(slow):
+    def slow_decide(request: DecisionRequest) -> DecisionReply:
+        return dataclasses.replace(_decide_answer(request), delay=0.3)
+
+    with install(slow, decide=slow_decide):
         assert _LANES[lane]() is not None
 
     with pytest.raises(TimeoutError):

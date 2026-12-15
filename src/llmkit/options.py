@@ -3,9 +3,11 @@
 A feature module builds one :class:`LLMCallOptions` and passes it as
 ``options=`` to every call function (:func:`~llmkit.structured_llm_call`,
 :func:`~llmkit.text_llm_call`, :func:`~llmkit.text_llm_call_stream`,
-:func:`~llmkit.tool_llm_call`, :func:`~llmkit.tool_llm_call_stream`, and the
-sync wrappers) instead of repeating the same per-call keyword block at each
-site. This module owns only the *merge*: collapsing the three precedence
+:func:`~llmkit.tool_llm_call`, :func:`~llmkit.tool_llm_call_stream`,
+:func:`~llmkit.decision_llm_call`, and the sync wrappers) instead of repeating
+the same per-call keyword block at each site. The decision pair honours only
+``model``, ``timeout`` and ``retry`` and refuses a bundle that sets a chat-only
+field. This module owns only the *merge*: collapsing the three precedence
 layers — the provider the call runs on (the registered one, or ``provider``),
 a shared ``LLMCallOptions``, and the explicit per-call keywords — into the
 single :class:`ResolvedCallArgs` shape every call function forwards to the
@@ -75,7 +77,8 @@ class LLMCallOptions:
     :func:`text_llm_call`, :func:`text_llm_call_sync`,
     :func:`text_llm_call_stream`, :func:`text_llm_call_stream_sync`,
     :func:`tool_llm_call`, :func:`tool_llm_call_sync`,
-    :func:`tool_llm_call_stream` and :func:`tool_llm_call_stream_sync`): a feature
+    :func:`tool_llm_call_stream`, :func:`tool_llm_call_stream_sync`,
+    :func:`decision_llm_call` and :func:`decision_llm_call_sync`): a feature
     module builds one
     ``LLMCallOptions`` once and passes it as ``options=`` to every call,
     instead of repeating the same keyword block at each site. The flat

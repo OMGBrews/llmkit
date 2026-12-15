@@ -93,9 +93,12 @@ from llmkit._snapshot import snapshot_data
 from llmkit._transport import (
     CallContext,
     CallKind,
+    DecisionContext,
     ServiceTiers,
     WireChunk,
+    WireDecision,
     WireFunction,
+    WireRefusal,
     WireRequest,
     WireResponse,
     WireStreamEnd,
@@ -105,6 +108,17 @@ from llmkit._transport import (
     active_double,
 )
 from llmkit._types import ChatMessage, ReasoningEffort, ServiceTierRequest
+from llmkit.decisions import (
+    ChoiceAnswer,
+    ChoiceProbability,
+    DecisionAnswer,
+    DecisionQuestion,
+    PredicateAnswer,
+    ScoreAnswer,
+    ScoreProbability,
+    answer_matches,
+    question_data,
+)
 from llmkit.exceptions import (
     REPAIRABLE_PARSE_ERRORS,
     ContentFilterError,
@@ -2121,6 +2135,205 @@ async def acompletion_text(
         response.native_finish_reason,
         response.finish_reason,
     )
+
+
+def _float_or_none(value: object) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _wire_answer(raw: object) -> DecisionAnswer | WireRefusal:
+    """One of LiteLLM's neutral decision answers as llmkit's own type.
+
+    The only code that reads LiteLLM's answer objects. A refusal, a ``box``
+    answer (llmkit never asks a box question) and anything whose fields do not
+    read as the documented types all become :class:`WireRefusal`: the question
+    went unanswered as far as the caller can tell.
+    """
+    kind = getattr(raw, "type", None)
+    if kind == "predicate":
+        probability = _float_or_none(getattr(raw, "probability", None))
+        if probability is not None:
+            return PredicateAnswer(probability=probability)
+    elif kind == "choice":
+        choice = cast("object", getattr(raw, "choice", None))
+        entries = cast("object", getattr(raw, "probabilities", None))
+        if isinstance(choice, (str, bool)) and isinstance(entries, (tuple, list)):
+            probabilities: list[ChoiceProbability] = []
+            for entry in cast("Sequence[object]", entries):
+                value = cast("object", getattr(entry, "value", None))
+                probability = _float_or_none(getattr(entry, "probability", None))
+                if not isinstance(value, (str, bool)) or probability is None:
+                    return WireRefusal()
+                probabilities.append(ChoiceProbability(value=value, probability=probability))
+            return ChoiceAnswer(
+                choice=choice,
+                probabilities=tuple(probabilities),
+                confidence=_float_or_none(getattr(raw, "confidence", None)),
+            )
+    elif kind == "score":
+        score = _float_or_none(getattr(raw, "score", None))
+        entries = cast("object", getattr(raw, "probabilities", None))
+        if score is not None and isinstance(entries, (tuple, list)):
+            levels: list[ScoreProbability] = []
+            for entry in cast("Sequence[object]", entries):
+                value = cast("object", getattr(entry, "value", None))
+                label = cast("object", getattr(entry, "label", None))
+                probability = _float_or_none(getattr(entry, "probability", None))
+                if type(value) is not int or not isinstance(label, str) or probability is None:
+                    return WireRefusal()
+                levels.append(ScoreProbability(value=value, label=label, probability=probability))
+            return ScoreAnswer(
+                score=score,
+                probabilities=tuple(levels),
+                confidence=_float_or_none(getattr(raw, "confidence", None)),
+            )
+    return WireRefusal()
+
+
+def _wire_decision(raw: object, questions: Mapping[str, DecisionQuestion]) -> WireDecision:
+    """LiteLLM's decision response as a :class:`WireDecision`, one entry per question.
+
+    LiteLLM returns the answers in question order, each echoing its
+    question's ``name``. An answer is matched by that name; one that carries
+    no name is matched by its position, but only to a question no named
+    answer claimed; a question with no answer, or with an
+    answer of another kind, is a refusal, as LiteLLM itself treats a missing
+    or mismatched provider answer.
+    """
+    raw_answers = cast("object", getattr(raw, "answers", None))
+    listed: list[object] = (
+        list(cast("Sequence[object]", raw_answers))
+        if isinstance(raw_answers, (tuple, list))
+        else []
+    )
+    # Names first, then positions for the questions no named answer claimed,
+    # so a nameless answer can never displace a named one.
+    names = list(questions)
+    by_name: dict[str, object] = {}
+    for answer in listed:
+        name = cast("object", getattr(answer, "name", None))
+        if isinstance(name, str):
+            _ = by_name.setdefault(name, answer)
+    for position, answer in enumerate(listed):
+        if not isinstance(getattr(answer, "name", None), str) and position < len(names):
+            _ = by_name.setdefault(names[position], answer)
+    answers: dict[str, DecisionAnswer | WireRefusal] = {}
+    for name, question in questions.items():
+        found = by_name.get(name)
+        answer = _wire_answer(found) if found is not None else WireRefusal()
+        if not isinstance(answer, WireRefusal) and not answer_matches(question, answer):
+            answer = WireRefusal()
+        answers[name] = answer
+    usage = cast("object", getattr(raw, "usage", None))
+    input_tokens = cast("object", getattr(usage, "input_tokens", None))
+    output_tokens = cast("object", getattr(usage, "output_tokens", None))
+    total_tokens = cast("object", getattr(usage, "total_tokens", None))
+    prompt = input_tokens if type(input_tokens) is int else None
+    completion = output_tokens if type(output_tokens) is int else None
+    total = total_tokens if type(total_tokens) is int else None
+    if total is None and (prompt is not None or completion is not None):
+        total = (prompt or 0) + (completion or 0)
+    return WireDecision(
+        answers=answers,
+        usage=WireUsage(prompt_tokens=prompt, completion_tokens=completion, total_tokens=total),
+        cost=_response_cost(raw),
+    )
+
+
+async def _adecisions(**kwargs: object) -> object:
+    """Typed boundary over ``litellm.adecisions``, normalizing transient errors.
+
+    Resolved inside the call, like :func:`_acompletion`, so the library's own
+    tests can patch ``llmkit._litellm.litellm.adecisions``. LiteLLM's own
+    retry wrapper acts on ``acompletion`` only, so a decision attempt is one
+    request and llmkit's retry policy is the only retry.
+    """
+    adecisions = cast("Callable[..., Coroutine[object, object, object]]", litellm.adecisions)
+    try:
+        return await adecisions(**kwargs)
+    except Exception as e:
+        normalized = normalize_transient_provider_error(e)
+        if normalized is not e:
+            raise normalized from e
+        raise
+
+
+async def adecide(
+    input: str,
+    questions: Mapping[str, DecisionQuestion],
+    *,
+    model: str,
+    provider: LLMProviderInterface,
+    timeout: float | None = None,
+    feature: str | None = None,
+    label: str | None = None,
+    call_id: str | None = None,
+    attempt: int | None = None,
+) -> WireDecision:
+    """One decision round trip through ``litellm.adecisions``.
+
+    Runs inside the route's rate-limiter slot, the same slot, adaptive limit
+    and circuit breaker the route's chat calls use (keyed by the provider's
+    ``name``), and debits the response's input tokens from its
+    tokens-per-minute budget. An installed :mod:`llmkit.testing` double
+    answers through its ``decide`` hook instead of the provider, under the
+    same deadline.
+
+    The request is LiteLLM's vendor-neutral shape: the input as text and the
+    questions as a list, each carrying its name. ``model`` is the bare model
+    id; the provider adds its routing prefix. The provider's
+    ``completion_kwargs()`` supply the credential and endpoint; nothing else
+    from the chat path (temperature, reasoning, service tier) is sent.
+    ``timeout`` is forwarded and enforced as a deadline (see :func:`_within`).
+    """
+    litellm_model = provider.litellm_model(model)
+    call = DecisionContext(
+        input=input,
+        questions=questions,
+        model=litellm_model,
+        provider=provider.name,
+        timeout=timeout,
+        feature=feature,
+        label=label,
+        call_id=call_id,
+        attempt=attempt,
+    )
+    async with GlobalRateLimiter.acquire_async(provider.name) as slot:
+        double = active_double()
+        if double is not None:
+            decide = cast(
+                "Callable[[DecisionContext], Awaitable[WireDecision]] | None",
+                getattr(double, "decide", None),
+            )
+            if decide is None:
+                raise TypeError(
+                    f"the installed transport double {type(double).__name__} has no decide() "
+                    + "hook, so it cannot answer a decision call; install a "
+                    + "llmkit.testing fake with decide="
+                )
+            response = await _within(timeout, decide(call))
+        else:
+            # One merge, the call's timeout winning, as on the chat path; the
+            # deadline is read from the merged request, so a numeric timeout
+            # the provider's own kwargs carry is enforced too.
+            request: dict[str, object] = {
+                **provider.completion_kwargs(),
+                **({"timeout": timeout} if timeout is not None else {}),
+            }
+            raw = await _within(
+                _deadline(request),
+                _adecisions(
+                    model=litellm_model,
+                    input=input,
+                    questions=[
+                        question_data(name, question) for name, question in questions.items()
+                    ],
+                    **request,
+                ),
+            )
+            response = _wire_decision(raw, questions)
+        slot.record_tokens(response.usage.debit())
+    return response
 
 
 async def acompletion_tools(

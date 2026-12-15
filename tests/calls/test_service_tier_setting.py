@@ -193,17 +193,38 @@ def _only(fake: FakeTransport, records: list[LLMCallRecord]) -> tuple[str | None
 # --- the setting's surface ----------------------------------------------------
 
 
+#: Call families that are not chat completions, so have no service tier: a
+#: decision call asks a decision model closed questions, and a tier is a chat
+#: setting of its route (the decision call refuses ``LLMCallOptions.service_tier``
+#: and ignores a provider's configured tier). Excluded by name so a new chat
+#: family still joins the scan below automatically.
+_NON_CHAT_FAMILIES = ("decision_llm_call",)
+
+
 def _call_functions() -> dict[str, object]:
+    """Every public chat call function and sync twin."""
     return {
         name: cast("object", getattr(llm_calls, name))
         for name in llm_calls.__all__
-        if name.endswith("_llm_call") or "_llm_call_" in name
+        if (name.endswith("_llm_call") or "_llm_call_" in name)
+        and not name.startswith(_NON_CHAT_FAMILIES)
     }
+
+
+def test_the_chat_scan_excludes_exactly_the_decision_pair() -> None:
+    """The exclusion above drops the two decision functions and nothing else."""
+    every = {
+        name for name in llm_calls.__all__ if name.endswith("_llm_call") or "_llm_call_" in name
+    }
+    assert every - set(_call_functions()) == {"decision_llm_call", "decision_llm_call_sync"}
+    for name in ("decision_llm_call", "decision_llm_call_sync"):
+        signature = inspect.signature(cast("type", getattr(llm_calls, name)))
+        assert "service_tier" not in signature.parameters, name
 
 
 def test_every_call_function_takes_a_keyword_only_unset_service_tier() -> None:
     functions = _call_functions()
-    assert len(functions) == 10, "the scan found every call function and sync twin"
+    assert len(functions) == 10, "the scan found every chat call function and sync twin"
     for name, fn in functions.items():
         parameter = inspect.signature(cast("type", fn)).parameters["service_tier"]
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY, name

@@ -11,10 +11,18 @@ from unittest.mock import patch
 import litellm
 import pytest
 
-from llmkit import UNSET, LLMCallOptions, ToolDefinition, Unset, calls
+from llmkit import (
+    UNSET,
+    LLMCallOptions,
+    PredicateAnswer,
+    PredicateQuestion,
+    ToolDefinition,
+    Unset,
+    calls,
+)
 from llmkit.options import resolve_call_args
-from llmkit.providers import OpenAIProvider
-from llmkit.testing import Reply, TransportRequest, install
+from llmkit.providers import GoogleProvider, OpenAIProvider
+from llmkit.testing import DecisionReply, DecisionRequest, Reply, TransportRequest, install
 from tests._support import OkSchema
 
 _TOOLS = [ToolDefinition("lookup", "", {"type": "object"})]
@@ -41,6 +49,8 @@ def test_signatures_expose_timeout() -> None:
         calls.tool_llm_call_sync,
         calls.tool_llm_call_stream,
         calls.tool_llm_call_stream_sync,
+        calls.decision_llm_call,
+        calls.decision_llm_call_sync,
     ):
         assert "timeout" in inspect.signature(surface).parameters
 
@@ -198,3 +208,89 @@ def test_fake_delay_past_the_timeout_times_out_and_is_retried() -> None:
         assert calls.text_llm_call_sync("hi", feature="test", timeout=0.01) == "ok"
     assert [request.timeout for request in installed.requests] == [0.01, 0.01]
     assert [request.attempt for request in installed.requests] == [1, 2]
+
+
+# --- the decision call -----------------------------------------------------------
+
+_QUESTIONS = {"ok": PredicateQuestion("Is it ok?")}
+
+
+def _google() -> GoogleProvider:
+    return GoogleProvider(api_key="k")
+
+
+def _decision_response() -> object:
+    """A stand-in for LiteLLM's decision response: one predicate answer."""
+    return SimpleNamespace(
+        answers=(SimpleNamespace(type="predicate", name="ok", probability=0.75),),
+        usage=SimpleNamespace(input_tokens=3, output_tokens=0, total_tokens=3),
+        _hidden_params={},
+    )
+
+
+async def _decide(lane: str, timeout: float | None | Unset) -> None:
+    if lane == "decision":
+        result = await calls.decision_llm_call(
+            "hi", _QUESTIONS, feature="test", timeout=timeout, provider=_google()
+        )
+    else:
+        # Called inside ``asyncio.run``: the sync form bridges to llmkit's loop.
+        result = calls.decision_llm_call_sync(
+            "hi", _QUESTIONS, feature="test", timeout=timeout, provider=_google()
+        )
+    assert result.answers["ok"] == PredicateAnswer(probability=0.75)
+
+
+@pytest.mark.parametrize("lane", ["decision", "decision_sync"])
+@pytest.mark.parametrize("timeout", [UNSET, None, 0.0, 1.25])
+def test_timeout_reaches_litellm_on_the_decision_lanes(
+    lane: str, timeout: float | None | Unset
+) -> None:
+    """Only ``litellm.adecisions`` is stubbed; the decision transport builds the request."""
+    captured: list[dict[str, object]] = []
+
+    async def _fake_adecisions(**kwargs: object) -> object:
+        captured.append(kwargs)
+        return _decision_response()
+
+    with patch("llmkit._litellm.litellm.adecisions", _fake_adecisions):
+        asyncio.run(_decide(lane, timeout))
+    assert len(captured) == 1
+    assert captured[0]["model"] == "gemini/gemini-decision-1"
+    if timeout is UNSET or timeout is None:
+        assert "timeout" not in captured[0]
+    else:
+        assert captured[0]["timeout"] == timeout
+
+
+def test_options_timeout_reaches_the_decision_fake_request() -> None:
+    def _decide_ok(_request: DecisionRequest) -> DecisionReply:
+        return DecisionReply({"ok": PredicateAnswer(probability=0.5)})
+
+    with install(decide=_decide_ok) as installed:
+        _ = calls.decision_llm_call_sync(
+            "hi",
+            _QUESTIONS,
+            feature="test",
+            provider=_google(),
+            options=LLMCallOptions(timeout=2.5),
+        )
+    assert [request.timeout for request in installed.decision_requests] == [2.5]
+
+
+def test_a_late_decision_reply_times_out_and_is_retried() -> None:
+    """The decision fake answers under llmkit's deadline, as the chat fake does."""
+
+    def _late_once(request: DecisionRequest) -> DecisionReply:
+        return DecisionReply(
+            {"ok": PredicateAnswer(probability=0.5)},
+            delay=1.0 if request.attempt == 1 else 0.0,
+        )
+
+    with install(decide=_late_once) as installed:
+        result = calls.decision_llm_call_sync(
+            "hi", _QUESTIONS, feature="test", provider=_google(), timeout=0.01
+        )
+    assert result.answers["ok"] == PredicateAnswer(probability=0.5)
+    assert [request.timeout for request in installed.decision_requests] == [0.01, 0.01]
+    assert [request.attempt for request in installed.decision_requests] == [1, 2]

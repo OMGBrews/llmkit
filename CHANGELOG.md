@@ -8,6 +8,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A decision call: closed questions answered with probabilities.**
+  `decision_llm_call` and `decision_llm_call_sync` send one input and named
+  closed questions to a decision model and return each answer's
+  probabilities, not generated text. Questions use LiteLLM's vendor-neutral
+  vocabulary: `PredicateQuestion` (yes/no), `ChoiceQuestion` and
+  `ScoreQuestion`, with `ChoiceOption` and `ScoreLevel`. A `DecisionResult`
+  holds `PredicateAnswer`, `ChoiceAnswer` or `ScoreAnswer` values keyed by
+  question name, with token usage and LiteLLM's cost estimate; a predicate
+  answer has no confidence, choice and score answers have one where the
+  provider returns it. It is llmkit's first call that is not a chat
+  completion: it goes through `litellm.adecisions`. It is served on Google
+  AI Studio only (`GoogleProvider`, including a custom `base_url`), with
+  `gemini-decision-1` as the default model; every other route raises
+  `DecisionRouteUnsupportedError` before any request. When the provider
+  refuses any question, the call raises `DecisionRefusedError`, naming the
+  refused questions and carrying the other answers, usage and cost; it is
+  not retried by default. The call is logged, retried on transient errors and
+  rate limited like the chat calls, sharing the Google AI Studio route's
+  budget, adaptive limit and circuit breaker. It honours only `model`,
+  `provider`, `retry` and `timeout` from `LLMCallOptions`; a bundle that sets
+  a chat-only field raises `ValueError`. It never reads the response cache.
+  `llmkit.testing` fakes it through `install(..., decide=...)`, with
+  `DecisionRequest`, `DecisionReply` and `REFUSED`. Each attempt's record has
+  `schema: decision`, the input as `prompt` and the answers keyed by name as
+  `response`. A new nullable `questions` key, last in the YAML body and not
+  on the `index.jsonl` line, holds the questions asked; `format_version`
+  stays `1`. Measured live on 2026-12-15 at LiteLLM 1.113.5 against Google
+  AI Studio.
+
 - **The log folder says when records were lost before reaching it.** When
   the built-in `LocalYamlLogSink` is installed, records lost before any write
   (a full delivery queue, delivery closed or unavailable, a stopped worker, an
@@ -102,6 +131,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The LiteLLM minimum is now `1.108.16`.** It is the first LiteLLM release
+  that ships `GeminiDecisionsConfig`, which the decision call needs on Google
+  AI Studio; 1.108.15 and earlier lack it. The pydantic floor is unchanged:
+  1.108.16 allows the same pydantic versions. The MCP-handler bypass for
+  LiteLLM 1.108.0 to 1.108.3 stays in place for now, although the new floor
+  no longer admits those releases.
 - **Stream cancellation has a distinct error.** A cancellation delivered
   into a text or tool stream or a cached replay now records `CancelledError`
   with any message. Closing an incomplete stream between items still records
