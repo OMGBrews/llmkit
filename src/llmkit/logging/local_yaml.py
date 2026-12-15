@@ -107,7 +107,7 @@ For record format version {format_version}; check each record's `format_version`
   sink's blob limit; `bytes` and `sha256` describe the decoded original.
 - **`index.jsonl`** rotates after a day with age retention, or independently by size; then only
   timestamped generations may exist. Lines can outlive their YAML. A line without `file` counts
-  `dropped` records lost unwritten, for `reason` (`select(.dropped)`). Filenames end in 8 random
+  `dropped` records lost unwritten, for `reason` (`select(.dropped)`). YAML names end in 8 random
   hex digits. `run_id` is null unless `run_scope`, `set_run_id` or `LLMKIT_RUN_ID` sets it.
 
 Use `head -qn1 *.yaml` for verdicts, `grep -l '^# ERROR' *.yaml` for failed attempts,

@@ -162,6 +162,7 @@ def test_late_drop_after_preparation_is_marked(
     assert _submit(delivery, _secret_record()) is None
     health = get_logging_health()
     assert (health.dropped, health.queued) == (1, 0)
+    assert read_markers(tmp_path) == []
     assert write_llm_log(make_record()) is not None
     assert _losses(read_markers(tmp_path)) == {_CLOSED: 1}
 
@@ -204,6 +205,7 @@ def test_exit_drain_timeout_is_marked_by_the_write_still_in_flight(tmp_path: Pat
     assert _submit(delivery, _secret_record()) is not None
     assert delivery.flush(0.01, terminal=True) is False
     assert get_logging_health().dropped == 1
+    assert read_markers(tmp_path) == []
     gate.release.set()
     thread = delivery.thread
     assert thread is not None
@@ -229,6 +231,7 @@ def test_preparation_failure_is_marked(tmp_path: Path, monkeypatch: pytest.Monke
         assert _submit(delivery, _secret_record()) is None
     health = get_logging_health()
     assert (health.preparation_failed, health.failed, health.dropped) == (1, 1, 0)
+    assert read_markers(tmp_path) == []
 
     assert _submit(delivery, make_record(label="kept")) is not None
     assert delivery.flush(5)
@@ -481,7 +484,12 @@ def test_a_base_exception_from_the_marker_restores_then_propagates(tmp_path: Pat
 def test_drops_do_no_file_io_on_the_callers_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every drop path only counts: no marker write, no ``open``, on the caller."""
+    """Every caller-side loss path only counts: no ``open``, no marker write.
+
+    Covers the admission drops, a failed preparation, a late drop after
+    preparation, a worker that fails to start, and the records a terminal
+    flush discards on the flushing caller's thread.
+    """
     sink = _MarkerSink(tmp_path, None)
     previous = registry.get_log_sink()
     configure_llm_logging(cast("LogSink", sink))
@@ -492,17 +500,73 @@ def test_drops_do_no_file_io_on_the_callers_path(
         opened.append(str(args[0]))
         return real_open(*args, **kwargs)  # pyright: ignore[reportCallIssue, reportArgumentType, reportUnknownVariableType]  # transparent pass-through spy
 
+    def failing_snapshot(record: LLMCallRecord) -> LLMCallRecord:
+        del record
+        raise RuntimeError("cannot snapshot")
+
+    def refuse(self: threading.Thread) -> None:
+        del self
+        raise RuntimeError("cannot start thread")
+
+    snapshot = _delivery._snapshot_record
     try:
-        delivery = _delivery._Delivery()
-        delivery.reservations = delivery.policy.queue_capacity
-        monkeypatch.setattr("builtins.open", watching_open)
-        assert _submit(delivery, _secret_record()) is None
-        delivery.reservations = 0
-        delivery.closed = True
-        assert _submit(delivery, _secret_record()) is None
-        monkeypatch.undo()
+        with monkeypatch.context() as patched:
+            patched.setattr("builtins.open", watching_open)
+            full = _delivery._Delivery()
+            full.reservations = full.policy.queue_capacity
+            assert _submit(full, _secret_record()) is None
+
+            closed = _delivery._Delivery()
+            closed.closed = True
+            assert _submit(closed, _secret_record()) is None
+
+            with monkeypatch.context() as failing:
+                failing.setattr(_delivery, "_snapshot_record", failing_snapshot)
+                assert _submit(_delivery._Delivery(), _secret_record()) is None
+
+            late = _delivery._Delivery()
+
+            def closing_snapshot(record: LLMCallRecord) -> LLMCallRecord:
+                late.closed = True
+                return snapshot(record)
+
+            with monkeypatch.context() as closing:
+                closing.setattr(_delivery, "_snapshot_record", closing_snapshot)
+                assert _submit(late, _secret_record()) is None
+
+            with monkeypatch.context() as unstartable:
+                unstartable.setattr(threading.Thread, "start", refuse)
+                assert _submit(_delivery._Delivery(), _secret_record()) is None
         assert opened == [] and sink.seen == []
-        assert get_logging_health().dropped == 2
+
+        # A terminal flush discards queued records on the flushing thread.
+        gate = threading.Event()
+        entered = threading.Event()
+        blocking = _MarkerSink(tmp_path, None)
+        original = blocking.write_with_outcome
+
+        def held(record: LLMCallRecord) -> WriteOutcome:
+            entered.set()
+            _ = gate.wait(5)
+            return original(record)
+
+        blocking.write_with_outcome = held
+        configure_llm_logging(cast("LogSink", blocking))
+        draining = _delivery._Delivery()
+        assert _submit(draining, make_record(label="active")) is not None
+        assert entered.wait(5)
+        assert _submit(draining, _secret_record()) is not None
+        with monkeypatch.context() as patched:
+            patched.setattr("builtins.open", watching_open)
+            assert draining.flush(0.01, terminal=True) is False
+        assert opened == [] and blocking.seen == []
+        assert get_logging_health().dropped == 1
+        gate.set()
+        thread = draining.thread
+        assert thread is not None
+        thread.join(5)
+        # The write still in flight carried the discarded record's marker.
+        assert blocking.seen == [{_DRAIN_TIMED_OUT: 1}]
     finally:
         configure_llm_logging(previous)
 
