@@ -799,6 +799,36 @@ def _served_service_tier(raw: object, *, speed_sent: bool = False) -> str | None
     return None
 
 
+def _reports_counts(usage: WireUsage) -> bool:
+    """Whether *usage* carries any token count (cache counts aside)."""
+    return any(count is not None for count in (*usage.counts(), usage.reasoning_tokens))
+
+
+def _attempt_usage(raw: object, fallback: WireUsage | None = None) -> WireUsage:
+    """A structured attempt's in-call usage total, read from *raw*.
+
+    instructor's tally rewrites ``usage`` on the last rendered completion to
+    its in-call total, which is preferred (the success and validation paths
+    have always read it). It rewrites only a completion that reported counts,
+    so when the last send reported none, the total :func:`_render_model_response`
+    stamped is read instead, then *fallback*: earlier sends were still paid for.
+    """
+    usage = _wire_usage(raw)
+    if _reports_counts(usage):
+        return usage
+    hidden: object = getattr(raw, "_hidden_params", None)
+    stamped = (
+        cast("dict[str, object]", hidden).get("llmkit_usage_total")
+        if isinstance(hidden, dict)
+        else None
+    )
+    if isinstance(stamped, WireUsage) and _reports_counts(stamped):
+        return stamped
+    if fallback is not None and _reports_counts(fallback):
+        return fallback
+    return usage
+
+
 def _wire_response(raw: object, *, speed_sent: bool = False) -> WireResponse:
     """Convert a LiteLLM completion to :class:`WireResponse`.
 
@@ -851,7 +881,7 @@ def _wire_chunk(chunk: ModelResponseStream, *, speed_sent: bool = False) -> Wire
 
 
 def _render_model_response(
-    response: WireResponse, cache_usage: WireUsage, cost: float | None
+    response: WireResponse, cache_usage: WireUsage, cost: float | None, usage_total: WireUsage
 ) -> ModelResponse:
     """Present a :class:`WireResponse` in the shape instructor parses.
 
@@ -863,10 +893,13 @@ def _render_model_response(
     when some count was reported: a ``ModelResponse`` built without one has no
     ``usage`` attribute at all, which is what the original reported too.
 
-    ``cache_usage`` and ``cost`` are the in-call totals so far, not this
-    send's own: instructor rewrites ``usage`` on this same object to its
-    in-call total but never touches ``_hidden_params``, so the success return,
-    an exhausted repair and :func:`paid_completion_spend` all read totals.
+    ``cache_usage``, ``cost`` and ``usage_total`` are the in-call totals so
+    far, not this send's own: instructor rewrites ``usage`` on this same
+    object to its in-call total but never touches ``_hidden_params``, so the
+    success return, an exhausted repair and :func:`paid_completion_spend` all
+    read totals. ``usage_total`` is what :func:`_attempt_usage` falls back on
+    when instructor did not rewrite ``usage`` (it rewrites only a completion
+    that reported counts).
     """
     message: dict[str, object] = {"role": "assistant", "content": response.text}
     if response.tool_calls:
@@ -909,6 +942,7 @@ def _render_model_response(
         {
             **({"response_cost": cost} if cost is not None else {}),
             "llmkit_cache_usage": cache_usage,
+            "llmkit_usage_total": usage_total,
         }
     )
     return rendered
@@ -1016,7 +1050,9 @@ async def _instructor_completion(
         cost=invocations.cost,
         include_truncation=False,
     )
-    return _render_model_response(response, invocations.cache_usage, invocations.cost)
+    return _render_model_response(
+        response, invocations.cache_usage, invocations.cost, invocations.usage
+    )
 
 
 def _stricten_json_schema_response_format(kwargs: dict[str, object]) -> None:
@@ -1735,7 +1771,7 @@ async def acompletion_structured[T: BaseModel](
                 total_tokens=truncated.total_tokens,
                 reasoning_tokens=truncated.reasoning_tokens,
             )
-            truncated_usage = _wire_usage(e.last_completion)
+            truncated_usage = _attempt_usage(e.last_completion, invocations.usage)
             slot.record_tokens(truncated_usage.debit())
             raise OutputLimitError(
                 model=litellm_model,
@@ -1759,7 +1795,7 @@ async def acompletion_structured[T: BaseModel](
             # A failed parse was still paid for: the last rendered completion
             # carries instructor's in-call usage total (as on success, below),
             # which the TPM limiter is debited and the call log records.
-            failed_usage = _wire_usage(last_completion)
+            failed_usage = _attempt_usage(last_completion, invocations.usage)
             failed_cost = _response_cost(last_completion)
             if _is_no_choice_error(cause, last_completion):
                 slot.record_tokens(failed_usage.debit())
@@ -1816,14 +1852,15 @@ async def acompletion_structured[T: BaseModel](
         # the last wire response.
         parsed, raw_completion = cast("tuple[object, object]", result)
         response = _wire_response(raw_completion)
-        slot.record_tokens(response.usage.debit())
+        usage = _attempt_usage(raw_completion, invocations.usage)
+        slot.record_tokens(usage.debit())
     # The text instructor validated: every shipped mode parses
     # ``choices[0].message.content`` as it stands, so it is what a cache stores.
     text = _completion_text(raw_completion) or ""
     return (
         _as_output_schema(parsed, output_schema, text),
         response.cost,
-        response.usage,
+        usage,
         text,
         invocations.native_finish_reason,
         invocations.finish_reason,
@@ -1839,20 +1876,22 @@ def paid_completion_spend(
     escapes :func:`acompletion_structured` as instructor's
     ``InstructorRetryException`` (the retry layer classifies through it), whose
     ``last_completion`` is the rejected answer that was already paid for. The
-    structured lane's call log records its usage and cost from here. ``None``
-    when *exc* is not that wrap or carries no reported usage (the transport
+    structured lane's call log records its usage and cost from here, both
+    in-call totals over the sends that returned. ``None`` when *exc* is not
+    that wrap or carries neither reported usage nor a cost (the transport
     failed before any completion arrived).
     """
     if not isinstance(exc, InstructorRetryException):
         return None
     completion = getattr(exc, "last_completion", None)
-    usage = _wire_usage(completion)
-    if all(
+    usage = _attempt_usage(completion)
+    cost = _response_cost(completion)
+    if cost is None and all(
         value is None
         for value in (*usage.counts(), usage.cache_write_tokens, usage.cached_read_tokens)
     ):
         return None
-    return usage, _response_cost(completion)
+    return usage, cost
 
 
 def _is_no_choice_error(cause: BaseException, last_completion: object) -> bool:

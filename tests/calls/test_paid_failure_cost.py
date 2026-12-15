@@ -286,3 +286,57 @@ def test_a_reported_completion_count_is_in_the_message() -> None:
     error = OutputLimitError(model="m", max_tokens=5, completion_tokens=4, approximate_cost=0.01)
     assert "(max_tokens=5, generated 4 tokens)" in str(error)
     assert error.approximate_cost == 0.01
+
+
+# --- A last send that reported a cost but no counts -----------------------------
+
+
+@pytest.mark.parametrize("ending", ["truncated", "exhausted", "transport", "success"])
+async def test_a_last_send_without_counts_keeps_the_earlier_sends_usage(ending: str) -> None:
+    """instructor rewrites ``usage`` to its in-call total only on a completion
+    that reported counts. When the last send reported none, the attempt's
+    usage and TPM debit still cover the earlier send, and its cost still
+    covers both."""
+    last = {
+        "truncated": Reply.text('{"n": ', finish_reason="length", cost=0.004),
+        "exhausted": Reply.text("still not", cost=0.004),
+        "transport": Reply.text("still not", cost=0.004),
+        "success": Reply.text('{"n": 1}', cost=0.004),
+    }[ending]
+    sends: list[int] = []
+
+    def answer(_request: object) -> Reply:
+        sends.append(len(sends))
+        if len(sends) == 1:
+            return _FIRST
+        if len(sends) == 2:
+            return last
+        raise litellm.exceptions.APIConnectionError(
+            message="boom", llm_provider="openai", model="gpt-4.1-mini"
+        )
+
+    expected_error: type[BaseException] | None = {
+        "truncated": OutputLimitError,
+        "exhausted": StructuredOutputError,
+        "transport": InstructorRetryException,
+        "success": None,
+    }[ending]
+    debits: list[int | None] = []
+    with _limiter(debits), install(answer), capture_llm_records() as records:
+        call = structured_llm_call(
+            "q",
+            _Number,
+            feature="f",
+            retry=NO_RETRY,
+            provider=_PROVIDER,
+            schema_repairs=2 if ending == "transport" else 1,
+        )
+        if expected_error is None:
+            _ = await call
+        else:
+            with pytest.raises(expected_error):
+                _ = await call
+    assert debits == [15]
+    [record] = records
+    assert record.usage == _usage(10, 5, 15)
+    assert record.approximate_cost == pytest.approx(_TOTAL_COST)

@@ -123,10 +123,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stream reported no usage; the reader's guide in new log folders says so,
   and folders that already hold a guide keep it.
 - **A structured attempt's cost covers its repair sends.** After instructor's
-  in-call schema repair, `approximate_cost` (on the record, on
-  `StructuredOutputError` and on the errors above) was the last send's cost
-  while `usage` was the in-call total; it is now the sum of every send that
-  returned. A repair that ends in a content filter or provider failure now
+  in-call schema repair, `approximate_cost` on the record and on
+  `StructuredOutputError` was the last send's cost while `usage` was the
+  in-call total; it is now the sum of every send that returned, and the new
+  `approximate_cost` on `FinishReasonError` and `OutputLimitError` is that
+  sum too. When the last send reported a cost but no token counts, the
+  attempt's `usage` and TPM debit now still cover the earlier sends. A repair that ends in a content filter or provider failure now
   records and debits to the TPM limit the in-call total `usage` rather than
   the last send's. A truncation after a repair now reports the truncated
   send's own counts in `output_limit`, `OutputLimitError.completion_tokens`,
@@ -209,7 +211,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   record then names the transport error). `StructuredOutputError` gains
   `usage` and `approximate_cost`, filled on the structured and compose lanes;
   on the structured lane both are totals over the attempt's repair sends (see
-  "Paid failed attempts record what they cost" above).
+  "A structured attempt's cost covers its repair sends" above).
 
 - **A rejected answer stays in the record.** A validation-failure record now
   keeps the rejected answer in `partial_text`: the answer text on the
