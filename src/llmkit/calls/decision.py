@@ -40,6 +40,7 @@ from llmkit.decisions import (
     DecisionResult,
     PredicateQuestion,
     ScoreQuestion,
+    answer_matches,
     answers_data,
     question_data,
 )
@@ -182,7 +183,9 @@ async def decision_llm_call(
             is fine); any other raises
             :class:`~llmkit.DecisionRouteUnsupportedError` before any request.
         retry: Transient-error retry budget, default-on; each attempt is its
-            own logged call. Pass :data:`~llmkit.NO_RETRY` to opt out.
+            own logged call. Pass :data:`~llmkit.NO_RETRY` to opt out. The
+            policy's validation budget does not apply: a decision call has no
+            answer to repair.
         options: Optional :class:`~llmkit.LLMCallOptions`. Only ``model``,
             ``provider``, ``retry`` and ``timeout`` apply; a bundle that sets
             any other field raises ``ValueError``.
@@ -251,16 +254,18 @@ async def decision_llm_call(
             wire = response.usage
             usage = TokenUsage(wire.prompt_tokens, wire.completion_tokens, wire.total_tokens)
             cost = response.cost
-            answered = {
-                name: answer
-                for name, answer in response.answers.items()
-                if not isinstance(answer, WireRefusal)
-            }
-            refused = tuple(
-                name
-                for name in owned
-                if isinstance(response.answers.get(name, WireRefusal()), WireRefusal)
-            )
+            # Built from the questions asked, in their order, so a double's
+            # answer to a question nobody asked, or of the wrong kind, can
+            # never reach the result: the latter is a refusal.
+            answered = {}
+            refused_names: list[str] = []
+            for name, question in owned.items():
+                answer = response.answers.get(name, WireRefusal())
+                if isinstance(answer, WireRefusal) or not answer_matches(question, answer):
+                    refused_names.append(name)
+                else:
+                    answered[name] = answer
+            refused = tuple(refused_names)
             if refused:
                 raise DecisionRefusedError(refused, answered, usage=usage, approximate_cost=cost)
             return DecisionResult(
@@ -300,7 +305,12 @@ async def decision_llm_call(
         _attempt,
         policy=args.retry,
         tag=label or feature,
-        validation_retry_on=args.retry.validation_retry_on,
+        # A decision call has no validation lane: nothing it raises is a
+        # rejected answer that another attempt could repair. A pydantic
+        # ValidationError here is LiteLLM refusing the request before sending
+        # it, which a re-send cannot fix, so the default policy's validation
+        # budget (LLM_SCHEMA_ERRORS) does not apply.
+        validation_retry_on=(),
     )
 
 

@@ -2192,8 +2192,9 @@ def _wire_decision(raw: object, questions: Mapping[str, DecisionQuestion]) -> Wi
     """LiteLLM's decision response as a :class:`WireDecision`, one entry per question.
 
     LiteLLM returns the answers in question order, each echoing its
-    question's ``name``. An answer is matched by that name, falling back to
-    its position when it carries none; a question with no answer, or with an
+    question's ``name``. An answer is matched by that name; one that carries
+    no name is matched by its position, but only to a question no named
+    answer claimed; a question with no answer, or with an
     answer of another kind, is a refusal, as LiteLLM itself treats a missing
     or mismatched provider answer.
     """
@@ -2203,13 +2204,17 @@ def _wire_decision(raw: object, questions: Mapping[str, DecisionQuestion]) -> Wi
         if isinstance(raw_answers, (tuple, list))
         else []
     )
+    # Names first, then positions for the questions no named answer claimed,
+    # so a nameless answer can never displace a named one.
+    names = list(questions)
     by_name: dict[str, object] = {}
-    for position, answer in enumerate(listed):
+    for answer in listed:
         name = cast("object", getattr(answer, "name", None))
         if isinstance(name, str):
             _ = by_name.setdefault(name, answer)
-        elif position < len(questions):
-            _ = by_name.setdefault(list(questions)[position], answer)
+    for position, answer in enumerate(listed):
+        if not isinstance(getattr(answer, "name", None), str) and position < len(names):
+            _ = by_name.setdefault(names[position], answer)
     answers: dict[str, DecisionAnswer | WireRefusal] = {}
     for name, question in questions.items():
         found = by_name.get(name)
@@ -2306,16 +2311,22 @@ async def adecide(
                 )
             response = await _within(timeout, decide(call))
         else:
+            # One merge, the call's timeout winning, as on the chat path; the
+            # deadline is read from the merged request, so a numeric timeout
+            # the provider's own kwargs carry is enforced too.
+            request: dict[str, object] = {
+                **provider.completion_kwargs(),
+                **({"timeout": timeout} if timeout is not None else {}),
+            }
             raw = await _within(
-                timeout,
+                _deadline(request),
                 _adecisions(
                     model=litellm_model,
                     input=input,
                     questions=[
                         question_data(name, question) for name, question in questions.items()
                     ],
-                    **({"timeout": timeout} if timeout is not None else {}),
-                    **provider.completion_kwargs(),
+                    **request,
                 ),
             )
             response = _wire_decision(raw, questions)

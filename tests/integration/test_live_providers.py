@@ -98,6 +98,7 @@ import copy
 import enum
 import os
 import socket
+import time
 from collections.abc import Awaitable, Callable, Generator
 from typing import NoReturn, Protocol, TypedDict, assert_never, cast, override
 from unittest.mock import patch
@@ -111,13 +112,20 @@ from pydantic import BaseModel, field_validator
 from llmkit import (
     NO_RETRY,
     ChatMessage,
+    ChoiceAnswer,
+    ChoiceQuestion,
     LLMProviderInterface,
+    PredicateAnswer,
+    PredicateQuestion,
     Provider,
+    ScoreAnswer,
+    ScoreQuestion,
     TextDeltaEvent,
     ToolCallResult,
     ToolDefinition,
     ToolName,
     capture_llm_records,
+    decision_llm_call,
     model_from_json_schema,
     structured_llm_call,
     text_llm_call,
@@ -1307,6 +1315,82 @@ async def test_google_tool_roundtrip_live() -> None:
         Provider.GOOGLE, model=_GOOGLE_MODEL, **_live_credentials(Provider.GOOGLE)
     )
     await _assert_tool_roundtrip(provider)
+
+
+@pytest.mark.asyncio
+async def test_google_decision_live() -> None:
+    """One decision call answers a predicate, a choice and a score question on AI Studio.
+
+    Google AI Studio is the only route a decision call serves. No ``model`` is
+    passed, so the call runs on ``DEFAULT_DECISION_MODEL``, and a retired
+    default fails here. The assertions are about the shape and accounting of
+    the answer, not the model's judgement: every probability is in range, each
+    choice option and score level has one entry, input tokens are charged and
+    output tokens are not, a cost is recorded, and the attempt's record carries
+    the questions a probability is unreadable without.
+    """
+    provider = make_provider(Provider.GOOGLE, **_live_credentials(Provider.GOOGLE))
+    questions = {
+        "is_refund_request": PredicateQuestion("Is the customer asking for a refund?"),
+        "topic": ChoiceQuestion(
+            "Which topic is the message about?", ["billing", "shipping", "account access"]
+        ),
+        "urgency": ScoreQuestion(
+            "How urgent is the customer's request?", ["low", "medium", "high"]
+        ),
+    }
+    started = time.monotonic()
+    with capture_llm_records() as records:
+        result = await decision_llm_call(
+            "I was charged twice for order 4471 this morning. Please refund the duplicate "
+            + "charge today; my rent is due tomorrow.",
+            questions,
+            feature="integration-decision-smoke",
+            label=provider.name,
+            provider=provider,
+        )
+    wall_seconds = time.monotonic() - started
+
+    assert list(result.answers) == list(questions)
+    predicate = result.answers["is_refund_request"]
+    assert isinstance(predicate, PredicateAnswer), predicate
+    assert 0.0 <= predicate.probability <= 1.0, predicate
+    choice = result.answers["topic"]
+    assert isinstance(choice, ChoiceAnswer), choice
+    assert [entry.value for entry in choice.probabilities] == [
+        "billing",
+        "shipping",
+        "account access",
+    ], choice
+    assert all(0.0 <= entry.probability <= 1.0 for entry in choice.probabilities), choice
+    score = result.answers["urgency"]
+    assert isinstance(score, ScoreAnswer), score
+    assert [entry.label for entry in score.probabilities] == ["low", "medium", "high"], score
+    assert all(0.0 <= entry.probability <= 1.0 for entry in score.probabilities), score
+    for confidence in (choice.confidence, score.confidence):
+        assert confidence is None or 0.0 <= confidence <= 1.0, confidence
+
+    usage = result.usage
+    assert usage.prompt_tokens is not None and usage.prompt_tokens > 0, usage
+    assert usage.completion_tokens in (0, None), usage
+    cost = result.approximate_cost
+    assert cost is not None and cost > 0, cost
+
+    [record] = records
+    assert record.error is None, record.error
+    assert record.schema == "decision"
+    assert record.approximate_cost == cost
+    assert record.questions is not None
+    assert [question["name"] for question in record.questions] == list(questions)
+    assert [question["type"] for question in record.questions] == [
+        "predicate",
+        "choice",
+        "score",
+    ]
+    print(
+        f"decision {provider.litellm_model(result.model)}: usage={usage}"
+        + f" approximate_cost={cost!r} wall={wall_seconds:.2f}s answers={dict(result.answers)}"
+    )
 
 
 @pytest.mark.asyncio

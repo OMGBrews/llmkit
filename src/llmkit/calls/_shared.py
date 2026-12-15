@@ -1,8 +1,10 @@
 """What every call family does once, in one place.
 
-The five families (structured, text, streamed text, tool, streamed tool) differ
-in what one *attempt* is; they agree on everything around it. That agreement
-lives here so the next family added does not become another copy:
+The five chat families (structured, text, streamed text, tool, streamed tool)
+differ in what one *attempt* is; they agree on everything around it. That
+agreement lives here so the next family added does not become another copy (the
+decision family reuses only the retry runner and record helpers; it resolves
+its own provider and options):
 
 * :func:`resolve_call` — the per-call resolution every family does before its
   first attempt: merge the options and build the provider exactly once, raising

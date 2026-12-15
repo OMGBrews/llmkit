@@ -24,6 +24,14 @@ expects:
 
 The sync stream forms run through the same lanes; their abandonment is pinned
 in ``tests/runtime/test_sync_stream.py`` and they get no cells here.
+
+The decision call (:func:`~llmkit.decision_llm_call`) is a sixth family here,
+``"decision"``, driven through the fake's ``decide=`` function on Google AI
+Studio, the one route it serves. It has no stream, cache, hook, tools, schema
+or finish reason, so most outcomes are not applicable to it, and it adds one
+outcome of its own, ``decision_refused``. Its records carry the questions
+asked under ``questions``, the last body key; every other family's record
+writes ``questions: null``.
 """
 
 from __future__ import annotations
@@ -39,20 +47,34 @@ from unittest.mock import patch
 import pytest
 
 from llmkit import (
+    NO_RETRY,
     STREAM_ABANDONED_ERROR,
+    ChoiceAnswer,
+    ChoiceProbability,
+    ChoiceQuestion,
+    DecisionQuestion,
     InMemoryLLMCache,
     LocalYamlLogSink,
+    PredicateAnswer,
+    PredicateQuestion,
     Provider,
     ResultValidationError,
     RetryPolicy,
+    ScoreAnswer,
+    ScoreProbability,
+    ScoreQuestion,
     TokenUsage,
     configure_llm_cache,
     configure_rate_limit,
     make_provider,
 )
 from llmkit import calls as llm_calls
+from llmkit.providers import GoogleProvider
 from llmkit.rate_limiting._tuning import BREAKER_MIN_SAMPLES
 from llmkit.testing import (
+    REFUSED,
+    DecisionReply,
+    DecisionRequest,
     FakeToolCall,
     Reply,
     TransportRequest,
@@ -134,12 +156,16 @@ def transport_error(type_name: str) -> State:
     return matches(rf"{type_name}: .+")
 
 
+#: A matrix family: one of the five chat lanes, or the decision call.
+type MatrixFamily = Family | Literal["decision"]
+MATRIX_FAMILIES: tuple[MatrixFamily, ...] = (*FAMILIES, "decision")
+
 BUFFERED: tuple[Family, ...] = ("structured", "text", "tool")
 STREAMS: tuple[Family, ...] = ("text_stream", "tool_stream")
 TOOL_LANES: tuple[Family, ...] = ("tool", "tool_stream")
 
 
-def no_answer(family: Family) -> object:
+def no_answer(family: MatrixFamily) -> object:
     """What ``response`` holds when an attempt produced no answer."""
     if family == "text_stream":
         return ""
@@ -148,8 +174,10 @@ def no_answer(family: Family) -> object:
     return None
 
 
-def base_states(family: Family) -> dict[str, State]:
+def base_states(family: MatrixFamily) -> dict[str, State]:
     """States every record of *family* has unless a cell says otherwise."""
+    if family == "decision":
+        return _decision_base_states()
     tool = family in TOOL_LANES
     return {
         "feature": eq(FEATURE),
@@ -165,10 +193,12 @@ def base_states(family: Family) -> dict[str, State]:
         "requests": LIST,
         "prompt": eq("hi"),
         "transport": eq("fake"),
+        # Only a decision record carries questions.
+        "questions": NULL,
     }
 
 
-def done(family: Family) -> State:
+def done(family: MatrixFamily) -> State:
     """The mapped reason of the clean answer :func:`_reply` gives *family*."""
     return eq("tool_calls" if family in TOOL_LANES else "stop")
 
@@ -201,6 +231,7 @@ type Outcome = Literal[
     "cancellation",
     "circuit_open",
     "compose_round",
+    "decision_refused",
 ]
 OUTCOMES = cast("tuple[Outcome, ...]", get_args(cast("object", Outcome.__value__)))
 
@@ -215,7 +246,7 @@ class Expect:
 
 @dataclass(frozen=True)
 class Cell:
-    family: Family
+    family: MatrixFamily
     outcome: Outcome
     expects: tuple[Expect, ...] = ()
     applicable: bool = True
@@ -228,7 +259,7 @@ class Cell:
         return f"{self.family}-{self.outcome}"
 
 
-def na(family: Family, outcome: Outcome, reason: str) -> Cell:
+def na(family: MatrixFamily, outcome: Outcome, reason: str) -> Cell:
     return Cell(family, outcome, applicable=False, reason=reason)
 
 
@@ -290,6 +321,7 @@ _NO_CACHE = "the tool lanes never read or write the response cache"
 _NO_STREAM_HOOK = "a stream has no on_result hook, so nothing rejects its replayed answer"
 _NO_SCHEMA = "only structured_llm_call parses a schema answer from text"
 _NO_COMPOSE = "only tool_llm_call takes output_schema= (compose)"
+_NO_QUESTIONS = "only a decision call asks questions a provider can refuse"
 
 
 def _first_chunk(family: Family) -> State:
@@ -660,6 +692,217 @@ def _cells() -> list[Cell]:
             if family == "tool"
             else na(family, "compose_round", _NO_COMPOSE)
         )
+        cells.append(na(family, "decision_refused", _NO_QUESTIONS))
+    cells.extend(_decision_cells())
+    return cells
+
+
+# --- The decision family -------------------------------------------------------
+
+_DECISION_PROVIDER = GoogleProvider(api_key="placeholder")
+_QUESTIONS: dict[str, DecisionQuestion] = {
+    "spam": PredicateQuestion("Is it spam?"),
+    "tone": ChoiceQuestion("Which tone?", ["calm", "angry"]),
+    "risk": ScoreQuestion("How risky?", ["low", "high"]),
+}
+#: What the record logs under ``questions``: LiteLLM's request shape, in order.
+_QUESTIONS_DUMP = [
+    {"type": "predicate", "name": "spam", "instructions": "Is it spam?"},
+    {
+        "type": "choice",
+        "name": "tone",
+        "instructions": "Which tone?",
+        "choices": [{"value": "calm"}, {"value": "angry"}],
+    },
+    {
+        "type": "score",
+        "name": "risk",
+        "instructions": "How risky?",
+        "levels": [{"label": "low"}, {"label": "high"}],
+    },
+]
+_SPAM = PredicateAnswer(probability=0.9)
+_TONE = ChoiceAnswer(
+    choice="calm",
+    probabilities=(ChoiceProbability("calm", 0.8), ChoiceProbability("angry", 0.2)),
+    confidence=0.7,
+)
+_RISK = ScoreAnswer(
+    score=0.25,
+    probabilities=(ScoreProbability(0, "low", 0.75), ScoreProbability(1, "high", 0.25)),
+)
+_SPAM_DUMP = {"type": "predicate", "probability": 0.9}
+_TONE_DUMP = {
+    "type": "choice",
+    "choice": "calm",
+    "probabilities": [
+        {"value": "calm", "probability": 0.8},
+        {"value": "angry", "probability": 0.2},
+    ],
+    "confidence": 0.7,
+}
+_RISK_DUMP = {
+    "type": "score",
+    "score": 0.25,
+    "probabilities": [
+        {"value": 0, "label": "low", "probability": 0.75},
+        {"value": 1, "label": "high", "probability": 0.25},
+    ],
+    "confidence": None,
+}
+_DECISION_RESPONSE = {"spam": _SPAM_DUMP, "tone": _TONE_DUMP, "risk": _RISK_DUMP}
+_NO_DECISION_CACHE = "a decision call never reads or writes the response cache"
+_NO_FINISH = "a decision response has no finish reason to report a truncation or failure"
+
+
+def _decision_base_states() -> dict[str, State]:
+    """States every decision record has: the chat-only fields stay ``None``."""
+    return {
+        "feature": eq(FEATURE),
+        "model": eq("gemini-decision-1"),
+        "provider": eq("Google AI Studio"),
+        "schema": eq("decision"),
+        "call_id": matches(r"[0-9a-f-]{8,}"),
+        "attempt": eq(1),
+        "cache_hit": eq(False),
+        "source_call_id": NULL,
+        "temperature": NULL,
+        "max_tokens": NULL,
+        "reasoning_effort": NULL,
+        "tools": NULL,
+        "tool_calls": NULL,
+        "output_limit": NULL,
+        "native_finish_reason": NULL,
+        "requested_service_tier": NULL,
+        "served_service_tier": NULL,
+        "first_chunk_ms": NULL,
+        "partial_text": NULL,
+        "duration_ms": FLOAT,
+        "requests": eq([]),
+        "prompt": eq("hi"),
+        "transport": eq("fake"),
+        "questions": eq(_QUESTIONS_DUMP),
+    }
+
+
+def _decision_cells() -> list[Cell]:
+    family: MatrixFamily = "decision"
+    cells = [
+        Cell(
+            family,
+            "success",
+            one(
+                "ok",
+                error=NULL,
+                response=eq(_DECISION_RESPONSE),
+                usage=eq(_USAGE_DUMP),
+                approximate_cost=eq(0.001),
+                queue_wait_ms=FLOAT,
+                finish_reason=NULL,
+            ),
+            header_cost="0.001",
+        )
+    ]
+    cells.extend(
+        Cell(
+            family,
+            outcome,
+            one(
+                "ERROR",
+                error=transport_error(type_name),
+                usage=NULL,
+                approximate_cost=NULL,
+                queue_wait_ms=FLOAT,
+                response=NULL,
+                finish_reason=NULL,
+            ),
+        )
+        for outcome, type_name in _TRANSPORT.items()
+    )
+    cells.extend(
+        [
+            na(family, "invalid_json", _NO_SCHEMA),
+            na(family, "on_result_rejects", _NO_HOOK),
+            na(family, "all_tool_calls_malformed", _NO_TOOLS),
+            na(family, "some_tool_calls_malformed", _NO_TOOLS),
+            Cell(
+                family,
+                "retry_attempt",
+                (
+                    Expect(
+                        "ERROR",
+                        {
+                            "error": transport_error("InternalServerError"),
+                            "attempt": eq(1),
+                            "response": NULL,
+                            "finish_reason": NULL,
+                        },
+                    ),
+                    Expect(
+                        "ok",
+                        {
+                            "error": NULL,
+                            "attempt": eq(2),
+                            "call_id": same_as("call_id", 0),
+                            "response": eq(_DECISION_RESPONSE),
+                            "finish_reason": NULL,
+                        },
+                    ),
+                ),
+            ),
+            na(family, "cache_hit", _NO_DECISION_CACHE),
+            na(family, "rejected_cache_hit", _NO_DECISION_CACHE),
+            na(family, "output_limit", _NO_FINISH),
+            na(family, "content_filter", _NO_FINISH),
+            na(family, "provider_failure", _NO_FINISH),
+            na(family, "mid_stream_failure", _NO_STREAM),
+            na(family, "abandoned_stream", _NO_STREAM),
+            Cell(
+                family,
+                "cancellation",
+                one(
+                    "ERROR",
+                    error=eq("CancelledError"),
+                    response=NULL,
+                    usage=NULL,
+                    finish_reason=NULL,
+                ),
+            ),
+            Cell(
+                family,
+                "circuit_open",
+                one(
+                    "ERROR",
+                    error=matches(r"CircuitOpenError: .+"),
+                    queue_wait_ms=NULL,
+                    usage=NULL,
+                    approximate_cost=NULL,
+                    response=NULL,
+                    label=eq("target"),
+                    finish_reason=NULL,
+                ),
+            ),
+            na(family, "compose_round", _NO_COMPOSE),
+            # A refused question fails the call, unretried by default; the
+            # paid attempt's record keeps the answered questions, usage and cost.
+            Cell(
+                family,
+                "decision_refused",
+                one(
+                    "ERROR",
+                    error=eq(
+                        "DecisionRefusedError: the provider refused 1 decision question(s): 'tone'"
+                    ),
+                    response=eq({"spam": _SPAM_DUMP, "risk": _RISK_DUMP}),
+                    usage=eq(_USAGE_DUMP),
+                    approximate_cost=eq(_PAID_FAILURE_COST),
+                    queue_wait_ms=FLOAT,
+                    finish_reason=NULL,
+                ),
+                header_cost=str(_PAID_FAILURE_COST),
+            ),
+        ]
+    )
     return cells
 
 
@@ -853,6 +1096,110 @@ async def _drive_compose(family: Family) -> None:
         )
 
 
+async def _decide(*, label: str = _LABEL, retry: RetryPolicy = NO_RETRY) -> object:
+    return await llm_calls.decision_llm_call(
+        "hi",
+        _QUESTIONS,
+        feature=FEATURE,
+        label=label,
+        provider=_DECISION_PROVIDER,
+        retry=retry,
+    )
+
+
+def _decision_reply(request: DecisionRequest | None = None, **kwargs: object) -> DecisionReply:
+    del request
+    answers = {"spam": _SPAM, "tone": _TONE, "risk": _RISK}
+    return DecisionReply(answers, **kwargs)  # pyright: ignore[reportArgumentType]  # test-helper kwargs
+
+
+def _decision_raising(make: Callable[[], Exception]) -> Callable[[DecisionRequest], DecisionReply]:
+    def decide(_request: DecisionRequest) -> DecisionReply:
+        raise make()
+
+    return decide
+
+
+async def _decide_success() -> None:
+    with install(decide=lambda r: _decision_reply(r, usage=_USAGE, cost=0.001)):
+        _ = await _decide()
+
+
+def _decision_transport_driver(make: Callable[[], Exception]) -> Callable[[], Awaitable[None]]:
+    async def drive() -> None:
+        with install(decide=_decision_raising(make)):
+            await _expect_raise(_decide())
+
+    return drive
+
+
+async def _decide_retry() -> None:
+    def decide(request: DecisionRequest) -> DecisionReply:
+        if request.attempt == 1:
+            raise server_error()
+        return _decision_reply(request)
+
+    with install(decide=decide):
+        _ = await _decide(retry=_BACKOFF_FREE_RETRY)
+
+
+async def _decide_cancellation() -> None:
+    started = asyncio.Event()
+
+    async def stall(request: DecisionRequest) -> DecisionReply:
+        started.set()
+        await asyncio.sleep(30)
+        return _decision_reply(request)
+
+    with install(decide=stall):
+        task = asyncio.create_task(_decide())
+        _ = await asyncio.wait_for(started.wait(), timeout=5)
+        _ = task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+async def _decide_circuit_open() -> None:
+    """Trip Google AI Studio's breaker with decision calls: breakers are per route."""
+    configure_rate_limit(breaker=True)
+    with install(decide=_decision_raising(rate_limit_error)) as installed:
+        for _ in range(BREAKER_MIN_SAMPLES):
+            await _expect_raise(_decide(label="trip"))
+        tripped = len(installed.decision_requests)
+        await _expect_raise(_decide(label="target"))
+    assert len(installed.decision_requests) == tripped, "the target call reached the provider"
+
+
+async def _decide_refused() -> None:
+    reply = DecisionReply(
+        {"spam": _SPAM, "tone": REFUSED, "risk": _RISK},
+        usage=_USAGE,
+        cost=_PAID_FAILURE_COST,
+    )
+    with install(decide=lambda _r: reply) as installed:
+        await _expect_raise(_decide(retry=RetryPolicy(backoff_base_seconds=0)))
+    # The default policy does not retry a refusal.
+    assert len(installed.decision_requests) == 1
+
+
+DECISION_DRIVERS: dict[Outcome, Callable[[], Awaitable[None]]] = {
+    "success": _decide_success,
+    "rate_limit": _decision_transport_driver(rate_limit_error),
+    "service_unavailable": _decision_transport_driver(service_unavailable_error),
+    "server_error": _decision_transport_driver(server_error),
+    "timeout": _decision_transport_driver(timeout_error),
+    "retry_attempt": _decide_retry,
+    "cancellation": _decide_cancellation,
+    "circuit_open": _decide_circuit_open,
+    "decision_refused": _decide_refused,
+}
+
+
+async def _chat_only(family: Family) -> None:
+    del family
+    raise AssertionError("decision_refused applies to the decision family only")
+
+
 DRIVERS: dict[Outcome, Callable[[Family], Awaitable[None]]] = {
     "success": _drive_success,
     "rate_limit": _transport_driver(rate_limit_error),
@@ -874,6 +1221,7 @@ DRIVERS: dict[Outcome, Callable[[Family], Awaitable[None]]] = {
     "cancellation": _drive_cancellation,
     "circuit_open": _drive_circuit_open,
     "compose_round": _drive_compose,
+    "decision_refused": _chat_only,
 }
 
 
@@ -908,9 +1256,12 @@ def test_delivery_is_available() -> None:
 
 def test_the_cell_list_covers_every_family_and_outcome_once() -> None:
     seen = [(cell.family, cell.outcome) for cell in CELLS]
-    assert sorted(seen) == sorted((f, o) for f in FAMILIES for o in OUTCOMES)
+    assert sorted(seen) == sorted((f, o) for f in MATRIX_FAMILIES for o in OUTCOMES)
     assert len(set(seen)) == len(seen)
     assert set(DRIVERS) == set(OUTCOMES)
+    assert set(DECISION_DRIVERS) == {
+        cell.outcome for cell in CELLS if cell.family == "decision" and cell.applicable
+    }
     for cell in CELLS:
         assert cell.applicable == bool(cell.expects), cell.id
         assert cell.applicable or cell.reason, f"{cell.id}: a not-applicable cell needs a reason"
@@ -929,7 +1280,10 @@ _APPLICABLE = [c for c in CELLS if c.applicable]
 
 @pytest.mark.parametrize("cell", _APPLICABLE, ids=[c.id for c in _APPLICABLE])
 async def test_cell_writes_one_complete_record_per_attempt(cell: Cell, log_dir: Path) -> None:
-    await DRIVERS[cell.outcome](cell.family)
+    if cell.family == "decision":
+        await DECISION_DRIVERS[cell.outcome]()
+    else:
+        await DRIVERS[cell.outcome](cell.family)
     health = await settle()
 
     every = read_disk(log_dir)
@@ -938,3 +1292,25 @@ async def test_cell_writes_one_complete_record_per_attempt(cell: Cell, log_dir: 
         check_contract(record)
     label = "target" if cell.outcome == "circuit_open" else _LABEL
     check_cell(cell, [r for r in every if r.body["label"] == label])
+
+
+async def test_questions_are_the_last_body_key_and_null_off_the_decision_call(
+    log_dir: Path,
+) -> None:
+    """One decision and one text record in one directory: ``questions`` is last in both.
+
+    The decision record holds the questions asked; the text record writes the
+    key with a null value rather than leaving it out.
+    """
+    with install(fake_answer, decide=_decision_reply):
+        _ = await _decide()
+        _ = await call("text", label=_LABEL)
+    _ = await settle()
+    records = {cast("str", r.body["schema"]): r for r in read_disk(log_dir)}
+    assert set(records) == {"decision", "text"}
+    for record in records.values():
+        check_contract(record)
+        assert list(record.body)[-1] == "questions"
+        assert "questions" not in record.index, "the index line stays compact"
+    assert records["decision"].body["questions"] == _QUESTIONS_DUMP
+    assert records["text"].body["questions"] is None
