@@ -15,6 +15,17 @@ place is answered by the fake instead of a provider::
     with install(fake):
         run_the_app()
 
+A decision call (:func:`~llmkit.decision_llm_call`) is answered by a separate
+function passed as ``decide=``, which receives a :class:`DecisionRequest` and
+returns a :class:`DecisionReply`; a fake for chat calls alone needs none::
+
+    def decide(request: DecisionRequest) -> DecisionReply:
+        return DecisionReply({"spam": PredicateAnswer(probability=0.97)})
+
+
+    with install(fake, decide=decide):
+        run_the_app()
+
 The fake receives one :class:`TransportRequest` per provider round trip,
 carrying the call's identity (``feature``, ``label``, call kind, ``call_id``,
 ``attempt``), its inputs, and the effective model settings. It returns a
@@ -61,8 +72,8 @@ import re
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from types import TracebackType
-from typing import Self
+from types import MappingProxyType, TracebackType
+from typing import Final, Self, override
 
 import httpx
 import openai
@@ -73,8 +84,11 @@ from llmkit._snapshot import snapshot_data, snapshot_tools
 from llmkit._transport import (
     CallContext,
     CallKind,
+    DecisionContext,
     WireChunk,
+    WireDecision,
     WireFunction,
+    WireRefusal,
     WireResponse,
     WireStreamEnd,
     WireToolCall,
@@ -84,11 +98,16 @@ from llmkit._transport import (
     remove_double,
 )
 from llmkit._types import ChatMessage, ReasoningEffort
+from llmkit.decisions import DecisionAnswer, DecisionQuestion, answer_matches
 from llmkit.exceptions import ServiceUnavailableError
 from llmkit.tools import TokenUsage, ToolChoice, ToolDefinition
 
 __all__ = [
+    "REFUSED",
     "CallKind",
+    "DecisionFake",
+    "DecisionReply",
+    "DecisionRequest",
     "Fake",
     "FakeToolCall",
     "FakeTransport",
@@ -108,7 +127,9 @@ class TransportRequest:
 
     Attributes:
         kind: Which call family is asking: ``"structured"``, ``"text"``,
-            ``"tool"``, ``"text_stream"`` or ``"tool_stream"``.
+            ``"tool"``, ``"text_stream"`` or ``"tool_stream"``. A decision
+            call reaches the ``decide=`` function as a :class:`DecisionRequest`
+            instead.
         feature: The caller's ``feature``.
         label: The caller's ``label``, or ``None``.
         call_id: The logical call's id, the same as the call log record's.
@@ -339,7 +360,7 @@ def _reply_finish_reason(reply: Reply) -> str:
     return "tool_calls" if reply.tool_calls else "stop"
 
 
-def _reply_usage(reply: Reply) -> WireUsage:
+def _reply_usage(reply: Reply | DecisionReply) -> WireUsage:
     if reply.usage is None:
         return WireUsage()
     return WireUsage(
@@ -349,6 +370,117 @@ def _reply_usage(reply: Reply) -> WireUsage:
         cache_write_tokens=reply.usage.cache_write_tokens,
         cached_read_tokens=reply.usage.cached_read_tokens,
     )
+
+
+@dataclass(frozen=True)
+class DecisionRequest:
+    """One decision round trip, as a ``decide=`` fake sees it.
+
+    Attributes:
+        feature: The caller's ``feature``.
+        label: The caller's ``label``, or ``None``.
+        call_id: The logical call's id, the same as the call log record's.
+        attempt: The absolute attempt number, the same as the call log
+            record's. A retried call reaches the fake once per attempt.
+        input: The text the questions are about.
+        questions: The questions, keyed by name, in the caller's order.
+        model: The resolved, provider-routed model id
+            (``"gemini/gemini-decision-1"`` by default).
+        provider: The provider's name.
+        timeout: The call's per-request timeout in seconds, or ``None``.
+        kind: Always ``"decision"``.
+    """
+
+    feature: str | None
+    label: str | None
+    call_id: str | None
+    attempt: int | None
+    input: str
+    questions: Mapping[str, DecisionQuestion]
+    model: str
+    provider: str
+    timeout: float | None
+    kind: CallKind = "decision"
+
+
+class _Refused:
+    """The type of :data:`REFUSED`; matched by type, so a copy still refuses."""
+
+    @override
+    def __repr__(self) -> str:
+        return "REFUSED"
+
+
+REFUSED: Final = _Refused()
+"""Put in :attr:`DecisionReply.answers` to make the provider refuse a question.
+
+A question left out of the reply is refused too, as LiteLLM refuses a
+question the provider did not answer; so is an answer of the wrong kind.
+"""
+
+
+@dataclass(frozen=True)
+class DecisionReply:
+    """A ``decide=`` fake's answer to one decision round trip.
+
+    Attributes:
+        answers: Answers keyed by question name: a
+            :class:`~llmkit.PredicateAnswer`, :class:`~llmkit.ChoiceAnswer` or
+            :class:`~llmkit.ScoreAnswer`, or :data:`REFUSED`. A question with no
+            entry, or with an answer of another kind, is refused. A name that is
+            not one of the request's questions raises ``ValueError`` when the
+            reply is used.
+        usage: Token usage to report, or ``None``. It is debited from the
+            tokens-per-minute limiter like a provider's.
+        cost: Finite nonnegative cost to report, or ``None``; bools are invalid.
+        delay: Seconds to wait before answering, inside the rate-limiter slot
+            and under the request's ``timeout``. Finite and nonnegative.
+    """
+
+    answers: Mapping[str, DecisionAnswer | _Refused]
+    usage: TokenUsage | None = None
+    cost: float | None = None
+    delay: float = 0.0
+
+    def __post_init__(self) -> None:
+        _ = duration(self.delay, "DecisionReply.delay")
+        if self.cost is not None:
+            _ = duration(self.cost, "DecisionReply.cost")
+
+
+DecisionFake = Callable[[DecisionRequest], DecisionReply | Awaitable[DecisionReply]]
+"""What :func:`install` accepts as ``decide=``: a function or coroutine function."""
+
+
+def _public_decision_request(call: DecisionContext) -> DecisionRequest:
+    return DecisionRequest(
+        feature=call.feature,
+        label=call.label,
+        call_id=call.call_id,
+        attempt=call.attempt,
+        input=call.input,
+        questions=MappingProxyType(dict(call.questions)),
+        model=call.model,
+        provider=call.provider,
+        timeout=call.timeout,
+    )
+
+
+def _wire_decision(reply: DecisionReply, questions: Mapping[str, DecisionQuestion]) -> WireDecision:
+    unknown = [name for name in reply.answers if name not in questions]
+    if unknown:
+        raise ValueError(
+            f"DecisionReply answers questions the request did not ask: {unknown!r}; "
+            + f"asked {list(questions)!r}"
+        )
+    answers: dict[str, DecisionAnswer | WireRefusal] = {}
+    for name, question in questions.items():
+        answer = reply.answers.get(name, REFUSED)
+        if isinstance(answer, _Refused) or not answer_matches(question, answer):
+            answers[name] = WireRefusal()
+        else:
+            answers[name] = answer
+    return WireDecision(answers=answers, usage=_reply_usage(reply), cost=reply.cost)
 
 
 Fake = Callable[[TransportRequest], Reply | Awaitable[Reply]]
@@ -384,18 +516,46 @@ def _public_request(call: CallContext) -> TransportRequest:
 class _Double:
     """The :class:`~llmkit._transport.TransportDouble` wrapping one installed fake."""
 
-    def __init__(self, fake: Fake) -> None:
-        self._fake: Fake = fake
+    def __init__(self, fake: Fake | None, decide: DecisionFake | None = None) -> None:
+        self._fake: Fake | None = fake
+        self._decide: DecisionFake | None = decide
         # Not reset in a forked child: a fake is test-only, and this lock is
         # held only to record or copy one request.
         self._lock: threading.Lock = threading.Lock()
         self._requests: list[TransportRequest] = []
+        self._decision_requests: list[DecisionRequest] = []
 
     def snapshot(self) -> list[TransportRequest]:
         with self._lock:
             return list(self._requests)
 
+    def decision_snapshot(self) -> list[DecisionRequest]:
+        with self._lock:
+            return list(self._decision_requests)
+
+    async def decide(self, call: DecisionContext) -> WireDecision:
+        if self._decide is None:
+            raise TypeError(
+                "this llmkit.testing fake has no decide= function, so it cannot answer "
+                + "a decision call; pass install(..., decide=...)"
+            )
+        request = _public_decision_request(call)
+        with self._lock:
+            self._decision_requests.append(request)
+        answer = self._decide(request)
+        reply = await answer if inspect.isawaitable(answer) else answer
+        if not isinstance(reply, DecisionReply):  # pyright: ignore[reportUnnecessaryIsInstance]  # untyped fakes
+            raise TypeError(f"a decide= fake must return DecisionReply, not {type(reply).__name__}")
+        if reply.delay:
+            await asyncio.sleep(reply.delay)
+        return _wire_decision(reply, call.questions)
+
     async def _reply(self, call: CallContext) -> Reply:
+        if self._fake is None:
+            raise TypeError(
+                "this llmkit.testing fake has only a decide= function, so it cannot "
+                + f"answer a {call.kind} call"
+            )
         request = _public_request(call)
         with self._lock:
             self._requests.append(request)
@@ -449,17 +609,29 @@ class FakeTransport:
     """An installed fake: a context manager for ``with`` and ``async with``.
 
     Entering installs the fake above any already installed; leaving removes it
-    and restores the previous one. :attr:`requests` lists every request the
-    fake has received, in arrival order.
+    and restores the previous one. :attr:`requests` lists every chat request the
+    fake has received, in arrival order, and :attr:`decision_requests` every
+    decision request.
+
+    *fake* answers the chat call families and *decide* answers decision calls;
+    either may be omitted, and a call whose function is missing raises
+    ``TypeError``. At least one is required.
     """
 
-    def __init__(self, fake: Fake) -> None:
-        self._double: _Double = _Double(fake)
+    def __init__(self, fake: Fake | None = None, *, decide: DecisionFake | None = None) -> None:
+        if fake is None and decide is None:
+            raise TypeError("FakeTransport needs a fake, a decide= function, or both")
+        self._double: _Double = _Double(fake, decide)
 
     @property
     def requests(self) -> list[TransportRequest]:
-        """A snapshot of the requests this fake has received."""
+        """A snapshot of the chat requests this fake has received."""
         return self._double.snapshot()
+
+    @property
+    def decision_requests(self) -> list[DecisionRequest]:
+        """A snapshot of the decision requests this fake has received."""
+        return self._double.decision_snapshot()
 
     def __enter__(self) -> Self:
         push_double(self._double)
@@ -485,13 +657,15 @@ class FakeTransport:
         self.__exit__(exc_type, exc, traceback)
 
 
-def install(fake: Fake) -> FakeTransport:
+def install(fake: Fake | None = None, *, decide: DecisionFake | None = None) -> FakeTransport:
     """Answer llmkit's provider round trips with *fake* inside a ``with`` block.
 
     Usable as ``with install(fake):`` or ``async with install(fake):``. With
-    no fake installed, the real transport runs.
+    no fake installed, the real transport runs. *decide* answers decision
+    calls (:func:`~llmkit.decision_llm_call`); pass it alone to fake only
+    those, or beside *fake*.
     """
-    return FakeTransport(fake)
+    return FakeTransport(fake, decide=decide)
 
 
 # A placeholder request for the simulated responses: httpx and the openai

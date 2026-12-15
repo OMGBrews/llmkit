@@ -272,3 +272,4 @@ class LLMCallRecord:
     requests: list[RequestSnapshot] = field(default_factory=list)
     transport: str | None = None
     finish_reason: str | None = None
+    questions: list[dict[str, object]] | None = None

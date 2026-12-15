@@ -100,7 +100,9 @@ For record format version {format_version}; check each record's `format_version`
   `repairs=<n>` for re-asks (tool retries count on the attempt after the rejection)
   and `cache=hit` for a cached answer (`source_call_id` identifies its original call).
 - **The body** lists metadata, then `error`, `partial_text` (truncated, filtered or
-  rejected answer), `response` (answer as data), `prompt` and `requests` in order.
+  rejected answer), `response` (answer as data), `prompt`, `requests` and `questions` in order.
+  A `schema: decision` record's `questions` holds the questions asked and its `response` the
+  answers keyed by question name.
   A `repair: true` request quotes the rejected answer and validation errors.
 - **A missing key** means the file predates the key, not that the value was null.
 - **`data:<type>;llmkit-elided,bytes=<n>,sha256=<hex>`** replaced an inline file over the
@@ -1186,6 +1188,8 @@ class LocalYamlLogSink:
             "response": cast("object", record.response),
             "prompt": record.prompt,
             "requests": record.requests,
+            # Added after format 1 shipped, so last: a decision call's questions.
+            "questions": record.questions,
         }
         header = self._summary_header(record)
 

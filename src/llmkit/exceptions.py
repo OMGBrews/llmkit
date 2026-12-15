@@ -192,7 +192,10 @@ class LlmkitError(Exception):
     (:class:`LLMClientNotConfiguredError`, :class:`ComposeUnsupportedError`,
     :class:`ToolChoiceUnsupportedError`,
     :class:`ReasoningEffortUnsupportedError`, :class:`ServiceTierUnsupportedError`,
-    :class:`SchemaEngineError`, :class:`UnsupportedSchemaError`). It
+    :class:`SchemaEngineError`, :class:`UnsupportedSchemaError`,
+    :class:`DecisionRouteUnsupportedError`), and a decision call's refused
+    questions (:class:`~llmkit.DecisionRefusedError`, defined in
+    :mod:`llmkit.decisions` beside the answers it carries). It
     does not catch the third-party errors a call can also raise (``openai``
     and ``httpx`` transport errors, a bare pydantic ``ValidationError``, and
     instructor's ``InstructorRetryException`` wrapping a transport or
@@ -975,4 +978,16 @@ class UnsupportedSchemaError(LlmkitError, TypeError):
     lane runs. A permanent programming error, outside
     :data:`LLM_RECOVERABLE_ERRORS`, and a :class:`TypeError` subclass because
     the schema, not the provider, is wrong.
+    """
+
+
+class DecisionRouteUnsupportedError(LlmkitError):
+    """A decision call was sent to a route that does not serve decisions.
+
+    :func:`~llmkit.decision_llm_call` serves Google AI Studio only: llmkit's
+    own :class:`~llmkit.providers.GoogleProvider`, including one built with a
+    custom ``base_url``. Every other built-in route and every host-written
+    provider raises this, after the provider is resolved and before the call
+    is claimed, rate limited, logged or sent. A permanent configuration
+    error, outside ``LLM_RECOVERABLE_ERRORS`` and never retried.
     """
