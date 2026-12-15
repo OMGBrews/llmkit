@@ -234,9 +234,30 @@ def _refuses_temperature(exc: Exception, kwargs: dict[str, object]) -> bool:
         return (
             status == 404
             and getattr(exc, "llm_provider", None) == "openrouter"
-            and _OPENROUTER_PARAMETER_FILTER in str(exc)
+            and _failed_at_openrouter_parameter_filter(exc)
         )
     return False
+
+
+def _failed_at_openrouter_parameter_filter(exc: NotFoundError) -> bool:
+    """Whether OpenRouter's 404 names its parameter filter as the failed routing step.
+
+    Through LiteLLM 1.111 the exception text was OpenRouter's whole error body,
+    so the step name appeared in ``str(exc)``. LiteLLM 1.112 reduced the text to
+    the body's ``message`` and kept the rest on ``exc.body``, where the step is
+    ``metadata.failed_routing_step``. Both are read, so the answer does not
+    depend on which LiteLLM is installed.
+    """
+    if _OPENROUTER_PARAMETER_FILTER in str(exc):
+        return True
+    body = cast("object", getattr(exc, "body", None))
+    if not isinstance(body, Mapping):
+        return False
+    metadata = cast("Mapping[object, object]", body).get("metadata")
+    if not isinstance(metadata, Mapping):
+        return False
+    step = cast("Mapping[object, object]", metadata).get("failed_routing_step")
+    return step == _OPENROUTER_PARAMETER_FILTER
 
 
 # Models whose refused temperature has already been reported at WARNING. A

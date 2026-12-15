@@ -5,23 +5,28 @@ client-side on GPT-5 models whose reasoning effort is not ``none`` and on Claude
 5.5-era models, a provider can refuse it server-side with an HTTP 400 when
 LiteLLM's model map does not know the model, and OpenRouter, whose requests
 always carry ``provider.require_parameters``, answers it with a 404 whose
-routing failed at its ``Filter by Parameters`` step. The transport funnel
+routing failed at its ``Filter by Parameters`` step (named in the exception
+text through LiteLLM 1.111, and only on ``exc.body`` from 1.112). The transport funnel
 (``llmkit._litellm._acompletion``) re-issues such a request exactly once with
 LiteLLM's per-call ``additional_drop_params=["temperature"]``, and every lane's
 call record then shows ``temperature: None`` — what was sent, not what was asked.
 
 The provider seam ``llmkit._litellm.litellm.acompletion`` is patched, so each
-test runs the real lane, transport and funnel over a scripted LiteLLM.
+test runs the real lane, transport and funnel over a scripted LiteLLM. One test
+instead runs the installed LiteLLM over a scripted HTTP reply, so the shape
+LiteLLM gives OpenRouter's 404 is measured rather than written down here.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import final
+from typing import cast, final
 from unittest.mock import MagicMock, patch
 
+import httpx
 import instructor
 import pytest
 from litellm import exceptions as litellm_errors
@@ -32,11 +37,13 @@ from llmkit import (
     UNSET,
     InMemoryLLMCache,
     OutputLimitError,
+    Provider,
     RetryPolicy,
     ServiceUnavailableError,
     Unset,
     capture_llm_records,
     configure_llm_cache,
+    make_provider,
 )
 from llmkit import calls as llm_calls
 from llmkit.logging import LLMCallRecord
@@ -78,6 +85,38 @@ def _openrouter_refusal() -> Exception:
     return litellm_errors.NotFoundError(
         message=_OPENROUTER_REFUSAL, model="openrouter/openai/gpt-6-luna", llm_provider="openrouter"
     )
+
+
+# The same refusal as LiteLLM 1.112 raises it: the exception text is only the
+# body's ``message``, and the failed routing step survives on ``exc.body``.
+_OPENROUTER_REFUSAL_MESSAGE = (
+    "No endpoints found that can handle the requested parameters. To learn more about "
+    "provider routing, visit: https://openrouter.ai/docs/guides/routing/provider-selection"
+)
+
+
+def _openrouter_error_body(failed_routing_step: str) -> dict[str, object]:
+    return {
+        "message": _OPENROUTER_REFUSAL_MESSAGE,
+        "code": 404,
+        "metadata": {
+            "routing_funnel": [{"step": "Initial Endpoints", "endpoint_count": 8}],
+            "failed_routing_step": failed_routing_step,
+        },
+    }
+
+
+def _openrouter_refusal_in_body(
+    failed_routing_step: str = "Filter by Parameters", llm_provider: str = "openrouter"
+) -> Exception:
+    error = litellm_errors.NotFoundError(
+        message=f"NotFoundError: OpenrouterException - {_OPENROUTER_REFUSAL_MESSAGE}",
+        model="openrouter/openai/gpt-6-luna",
+        llm_provider=llm_provider,
+    )
+    # Assigned, not passed: the floor LiteLLM's NotFoundError takes no ``body``.
+    error.body = _openrouter_error_body(failed_routing_step)
+    return error
 
 
 def _response(content: str) -> ModelResponse:
@@ -236,8 +275,8 @@ async def _run(
 
 @pytest.mark.parametrize(
     "refusal",
-    [_client_refusal, _server_refusal, _openrouter_refusal],
-    ids=["client", "server", "openrouter"],
+    [_client_refusal, _server_refusal, _openrouter_refusal, _openrouter_refusal_in_body],
+    ids=["client", "server", "openrouter", "openrouter-body"],
 )
 @pytest.mark.parametrize(("lane", "stream", "content"), _LANE_PARAMS)
 async def test_refused_temperature_is_dropped_once_and_recorded_as_none(
@@ -253,6 +292,59 @@ async def test_refused_temperature_is_dropped_once_and_recorded_as_none(
     # Only the named parameter differs: LiteLLM, not llmkit, removes the key.
     assert reissued["temperature"] == 0.0
     assert {k: v for k, v in reissued.items() if k != "additional_drop_params"} == refused
+    assert record.error is None
+    assert record.temperature is None
+
+
+async def test_the_installed_litellm_reports_openrouters_parameter_filter_recognisably() -> None:
+    """OpenRouter's 404, mapped by the installed LiteLLM, still gets the one re-issue.
+
+    The scripted refusals above fix the exception's shape by hand, so they
+    cannot notice LiteLLM changing it: 1.112 moved the failed routing step out
+    of the exception text and the re-issue silently stopped (seen live
+    2026-12-07). Here only the HTTP reply is scripted, with the body OpenRouter
+    sent that day (routing funnel trimmed), and LiteLLM builds the exception.
+    """
+    sent: list[dict[str, object]] = []
+
+    async def _openrouter(
+        _self: httpx.AsyncClient, request: httpx.Request, **_kwargs: object
+    ) -> httpx.Response:
+        body = cast("dict[str, object]", json.loads(request.content))
+        sent.append(body)
+        if "temperature" in body:
+            refusal = {"error": _openrouter_error_body("Filter by Parameters")}
+            return httpx.Response(404, json=refusal, request=request)
+        answer = {
+            "id": "gen-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "openai/gpt-6-luna",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "ok"},
+                }
+            ],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+        }
+        return httpx.Response(200, json=answer, request=request)
+
+    provider = make_provider(Provider.OPENROUTER, model="openai/gpt-6-luna", api_key="k")
+    with (
+        patch.object(httpx.AsyncClient, "send", _openrouter),
+        capture_llm_records() as records,
+    ):
+        text = await llm_calls.text_llm_call(
+            "hi", feature="t", provider=provider, temperature=0.0, retry=NO_RETRY
+        )
+
+    assert text == "ok"
+    refused, reissued = sent
+    assert refused["temperature"] == 0.0
+    assert "temperature" not in reissued
+    [record] = records
     assert record.error is None
     assert record.temperature is None
 
@@ -302,6 +394,14 @@ async def test_accepted_temperature_is_recorded_as_sent(
             ),
             id="404-filter-marker-other-provider",
         ),
+        pytest.param(
+            _openrouter_refusal_in_body(failed_routing_step="Filter by Regional Surcharge"),
+            id="openrouter-404-body-names-another-step",
+        ),
+        pytest.param(
+            _openrouter_refusal_in_body(llm_provider="openai"),
+            id="404-body-filter-marker-other-provider",
+        ),
     ],
 )
 async def test_other_errors_are_not_reissued(error: Exception) -> None:
@@ -327,7 +427,9 @@ async def test_a_503_naming_temperature_is_not_reissued_and_is_still_normalised(
 
 
 @pytest.mark.parametrize(
-    "refusal", [_client_refusal, _openrouter_refusal], ids=["client", "openrouter"]
+    "refusal",
+    [_client_refusal, _openrouter_refusal, _openrouter_refusal_in_body],
+    ids=["client", "openrouter", "openrouter-body"],
 )
 async def test_a_request_without_temperature_is_not_reissued(
     refusal: Callable[[], Exception],
@@ -351,7 +453,9 @@ async def test_a_host_drop_list_is_extended_not_replaced() -> None:
 
 
 @pytest.mark.parametrize(
-    "refusal", [_client_refusal, _openrouter_refusal], ids=["client", "openrouter"]
+    "refusal",
+    [_client_refusal, _openrouter_refusal, _openrouter_refusal_in_body],
+    ids=["client", "openrouter", "openrouter-body"],
 )
 async def test_a_request_already_dropping_temperature_is_not_reissued(
     refusal: Callable[[], Exception],
