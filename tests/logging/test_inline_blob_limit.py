@@ -403,24 +403,27 @@ def test_a_transform_skip_still_skips_with_the_limit_on(tmp_path: Path) -> None:
     assert list(tmp_path.glob("*.yaml")) == []
 
 
+_RESHAPED_REQUESTS: list[tuple[object, object]] = [
+    ("rewritten", "rewritten"),
+    (None, None),
+    # Only a list's mapping entries gain the ``outcome`` key every written
+    # entry carries; the rest of the shape is written as it came.
+    (
+        ["entry", 3, {"no": "messages"}, {"messages": "flat string"}],
+        [
+            "entry",
+            3,
+            {"no": "messages", "outcome": None},
+            {"messages": "flat string", "outcome": None},
+        ],
+    ),
+    (({"messages": []},), [{"messages": []}]),
+]
+
+
 @pytest.mark.parametrize(
     ("requests", "expected"),
-    [
-        ("rewritten", "rewritten"),
-        (None, None),
-        # Only a list's mapping entries gain the ``outcome`` key every written
-        # entry carries; the rest of the shape is written as it came.
-        (
-            ["entry", 3, {"no": "messages"}, {"messages": "flat string"}],
-            [
-                "entry",
-                3,
-                {"no": "messages", "outcome": None},
-                {"messages": "flat string", "outcome": None},
-            ],
-        ),
-        (({"messages": []},), [{"messages": []}]),
-    ],
+    _RESHAPED_REQUESTS,
     ids=["string", "none", "mixed-list", "tuple"],
 )
 def test_requests_in_another_shape_from_a_transform_keep_their_shape(

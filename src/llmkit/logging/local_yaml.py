@@ -223,10 +223,11 @@ def _written_requests(requests: object) -> object:
         return requests
     written: list[object] = []
     for entry in cast("list[object]", requests):
-        if isinstance(entry, dict) and "outcome" not in entry:
-            written.append({**cast("dict[object, object]", entry), "outcome": None})
+        mapping = cast("dict[object, object]", entry) if isinstance(entry, dict) else None
+        if mapping is not None and "outcome" not in mapping:
+            written.append({**mapping, "outcome": None})
         else:
-            written.append(entry)
+            written.append(cast("object", entry))
     return written
 
 

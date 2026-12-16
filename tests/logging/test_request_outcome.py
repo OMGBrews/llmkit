@@ -16,7 +16,7 @@ exhausted one.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import cast, final
 from unittest.mock import MagicMock, patch
@@ -97,7 +97,7 @@ def _rejected_types(outcome: RequestOutcome | None) -> list[str]:
     return [item["type"] for item in errors]
 
 
-def _scripted(*answers: str | Reply) -> object:
+def _scripted(*answers: str | Reply) -> Callable[[TransportRequest], Reply]:
     """A fake answering each send with the next scripted answer."""
     replies = iter(answers)
 
