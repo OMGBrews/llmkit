@@ -274,6 +274,10 @@ def check_contract(record: DiskRecord) -> None:
     body = record.body
     assert tuple(body) == YAML_KEYS, (record.path.name, set(body) ^ set(YAML_KEYS))
     assert isinstance(body["requests"], list), body["requests"]
+    # Every written entry ends with ``outcome``, ``null`` where none applies.
+    for entry in cast("list[object]", body["requests"]):
+        assert isinstance(entry, dict), entry
+        assert list(cast("dict[str, object]", entry))[-1] == "outcome", entry
 
     match = HEADER_LINE_1.match(record.header[0])
     assert match is not None, record.header[0]

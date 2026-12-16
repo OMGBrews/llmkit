@@ -30,6 +30,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reader's guide seeded in new log folders leads with the key and keeps the
   highest-attempt rule and its recipe for files without it; folders that
   already hold a guide keep it.
+
+- **Each structured repair round's outcome is in the record.** Every
+  structured-output `requests` entry whose answer reached the schema check now
+  carries `outcome`: `status: accepted`, or `status: rejected` with that
+  round's own validation `errors` as `loc`, `msg` and `type` items. A rejected
+  round no longer has to be read from the wording of the next entry's re-ask.
+  `accepted` means the answer passed schema validation; a later `on_result`
+  rejection shows in the record's `error`. No item copies the answer: pydantic's
+  `input` and `ctx` are left out. `outcome` is `null` on text, tool and compose
+  entries, a send that failed, was filtered or truncated, the refused send of a
+  temperature reissue, and a response with no choices; the YAML sink writes it
+  as `null` on every entry that lacks it. The key is optional on
+  `RequestSnapshot`, and the new `RequestOutcome` and `OutcomeErrorItem` types
+  are exported from `llmkit` and `llmkit.logging`. `format_version` stays `1`,
+  so a folder that already holds a reader's guide keeps its old text.
+
 - **A decision call: closed questions answered with probabilities.**
   `decision_llm_call` and `decision_llm_call_sync` send one input and named
   closed questions to a decision model and return each answer's

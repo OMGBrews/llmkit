@@ -57,7 +57,13 @@ from llmkit.logging.local_yaml import (
     RECORD_FORMAT_VERSION,
     LocalYamlLogSink,
 )
-from llmkit.logging.record import INDEX_FILENAME, LLMCallRecord, RequestSnapshot
+from llmkit.logging.record import (
+    INDEX_FILENAME,
+    LLMCallRecord,
+    OutcomeErrorItem,
+    RequestOutcome,
+    RequestSnapshot,
+)
 from llmkit.logging.registry import (
     configure_llm_logging,
     get_log_sink,
@@ -79,6 +85,8 @@ __all__ = [
     "LOG_RETENTION_ENV_VAR",
     "LLMCallRecord",
     "RequestSnapshot",
+    "RequestOutcome",
+    "OutcomeErrorItem",
     "LocalYamlLogSink",
     "LogSink",
     "LoggingFailure",

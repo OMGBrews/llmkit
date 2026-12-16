@@ -404,17 +404,27 @@ def test_a_transform_skip_still_skips_with_the_limit_on(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "requests",
+    ("requests", "expected"),
     [
-        "rewritten",
-        None,
-        ["entry", 3, {"no": "messages"}, {"messages": "flat string"}],
-        ({"messages": []},),
+        ("rewritten", "rewritten"),
+        (None, None),
+        # Only a list's mapping entries gain the ``outcome`` key every written
+        # entry carries; the rest of the shape is written as it came.
+        (
+            ["entry", 3, {"no": "messages"}, {"messages": "flat string"}],
+            [
+                "entry",
+                3,
+                {"no": "messages", "outcome": None},
+                {"messages": "flat string", "outcome": None},
+            ],
+        ),
+        (({"messages": []},), [{"messages": []}]),
     ],
     ids=["string", "none", "mixed-list", "tuple"],
 )
-def test_requests_in_another_shape_from_a_transform_are_written_unchanged(
-    tmp_path: Path, requests: object
+def test_requests_in_another_shape_from_a_transform_keep_their_shape(
+    tmp_path: Path, requests: object, expected: object
 ) -> None:
     def _reshape(record: LLMCallRecord) -> LLMCallRecord:
         return dataclasses.replace(record, requests=requests)
@@ -425,7 +435,6 @@ def test_requests_in_another_shape_from_a_transform_are_written_unchanged(
     )
 
     body = _body(path)
-    expected = list(cast("tuple[object, ...]", requests)) if type(requests) is tuple else requests
     assert body["requests"] == expected
     assert get_logging_health().failed == 0
 

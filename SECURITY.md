@@ -31,8 +31,10 @@ network service. The most security-relevant surfaces are:
   multimodal parts (inline base64 images and files verbatim), the tool
   definitions offered and the tool calls returned with their arguments, a
   per-dispatch `requests` copy of the messages sent (including rejected
-  answers that repairs send back), the answer, `partial_text`, and error text,
-  which can quote what the provider sent. An inline image is stored at least
+  answers that repairs send back), each structured round's validation errors
+  (`requests[].outcome`, whose `msg` repeats a custom validator's message
+  verbatim but never the answer itself), the answer, `partial_text`, and error
+  text, which can quote what the provider sent. An inline image is stored at least
   twice per attempt, so images multiply file size, unless the sink is built
   with [`max_inline_blob_bytes`](README.md#limiting-inline-images-and-files-max_inline_blob_bytes),
   which writes a marker (media type, decoded size and sha256) in place of
