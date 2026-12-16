@@ -8,6 +8,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Each failed attempt says whether its call failed there.** A new nullable
+  `retry` key records what the call's own retry loop decided after a failed
+  attempt: `retrying` (decided before the backoff wait, so a `retrying`
+  attempt with no later attempt is a call cut off while it waited), or a final
+  value naming why the call stopped: `final:attempts_exhausted`,
+  `final:validation_exhausted`, `final:not_retryable`,
+  `final:output_streamed` (a stream had already yielded output) or
+  `final:cancelled` (a cancellation, an interrupt or an abandoned stream). A
+  cache hit rejected by `on_result` reads `retrying`. A call with
+  `retry=NO_RETRY` and no loop of your own around it gets its value from the
+  same rule. It is `null` on a successful attempt and on an attempt that failed
+  with an ordinary error under a retry loop other than the call's own (your
+  own `with_retries` or `with_retries_stream` loop, or that of an llmkit call
+  whose `on_result` hook made this call), where a call failed only if its
+  highest `attempt` ended in error. It is in the YAML body after `attempt`, appended to
+  the `index.jsonl` line after `llmkit_version`, and, when not `null`, ends
+  header line 2 as `retry=<value>`, so `grep -l 'retry=final' *.yaml` lists
+  the attempt that ended each failed call (one cut off during a backoff wait
+  ends on `retrying` instead). `format_version` stays `1`. The
+  reader's guide seeded in new log folders leads with the key and keeps the
+  highest-attempt rule and its recipe for files without it; folders that
+  already hold a guide keep it.
 - **A decision call: closed questions answered with probabilities.**
   `decision_llm_call` and `decision_llm_call_sync` send one input and named
   closed questions to a decision model and return each answer's

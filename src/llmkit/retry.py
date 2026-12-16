@@ -15,10 +15,12 @@ as either composes with itself.
 
 Audit logging and timing remain the caller's concern: each attempt is its
 own LLM call (and its own log record), because the retry loop wraps the
-logging call functions rather than living inside them. The loop does own one
-piece of logging identity: a call function re-run by either loop joins the
+logging call functions rather than living inside them. The loop does own two
+pieces of logging identity: a call function re-run by either loop joins the
 loop's logical call, so its records share one ``call_id`` and number their
-``attempt`` across passes (see :class:`_CallLedger`).
+``attempt`` across passes (see :class:`_CallLedger`); and a failed attempt's
+record carries the decision the call's own loop makes about it, its ``retry``
+key (see :func:`retry_disposition`).
 
 One overall outer-attempt ceiling, with a smaller validation-retry allowance
 inside it: every pass counts against :attr:`RetryPolicy.max_attempts`, and a
@@ -48,7 +50,7 @@ from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Protocol, final
+from typing import Literal, Protocol, final
 
 import httpx
 
@@ -408,6 +410,42 @@ class _CallLedger:
                 return
 
 
+#: The values of a log record's ``retry`` key (see
+#: :attr:`~llmkit.logging.LLMCallRecord.retry`): the retry layer's disposition
+#: of one failed attempt. ``retrying`` is the decision to try again, made before
+#: the backoff wait; every ``final:`` value ends the logical call and says why.
+type RetryDisposition = Literal[
+    "retrying",
+    "final:attempts_exhausted",
+    "final:validation_exhausted",
+    "final:not_retryable",
+    "final:output_streamed",
+    "final:cancelled",
+]
+
+
+@final
+class _LoopState:
+    """What a running llmkit retry loop knows about its current attempt.
+
+    *policy* is the policy the loop received (the call functions pass a copy
+    with their own validation classes), *owner* the ``call_id`` of the call
+    whose own loop this is (``None`` for a host's :func:`with_retries` or
+    :func:`with_retries_stream`), *attempt* the 1-based pass now running and
+    *validation_failures* the validation failures already retried. A record
+    built while the attempt fails reads these through :func:`retry_disposition`
+    and so reaches the decision :func:`_decide` gives the loop a moment later.
+    """
+
+    __slots__ = ("attempt", "owner", "policy", "validation_failures")
+
+    def __init__(self, policy: RetryPolicy, owner: str | None) -> None:
+        self.policy: RetryPolicy = policy
+        self.owner: str | None = owner
+        self.attempt: int = 0
+        self.validation_failures: int = 0
+
+
 @final
 class _RetryScope:
     """Identity of one running llmkit retry loop: the task that owns it.
@@ -425,14 +463,16 @@ class _RetryScope:
     The same ownership test decides which calls join the loop's logical calls:
     *ledger* is the :class:`_CallLedger` a non-nested :func:`with_retries` or
     :func:`with_retries_stream` installs, read through
-    :func:`claim_logical_call`; ``None`` everywhere else.
+    :func:`claim_logical_call`; ``None`` everywhere else. *state* is the same
+    loop's :class:`_LoopState`, read through :func:`retry_disposition`.
     """
 
-    __slots__ = ("ledger", "task")
+    __slots__ = ("ledger", "state", "task")
 
-    def __init__(self, ledger: _CallLedger | None = None) -> None:
+    def __init__(self, ledger: _CallLedger | None = None, state: _LoopState | None = None) -> None:
         self.task: asyncio.Task[object] | None = asyncio.current_task()
         self.ledger: _CallLedger | None = ledger
+        self.state: _LoopState | None = state
 
 
 #: Identifies the llmkit retry loop active in this dynamic scope by the task
@@ -487,6 +527,43 @@ def count_extra_attempt(call_id: str) -> None:
     if scope is None or scope.ledger is None or scope.task is not asyncio.current_task():
         return
     scope.ledger.count_extra(call_id)
+
+
+def retry_disposition(
+    error: BaseException | None, *, call_id: str | None, yielded_any: bool = False
+) -> RetryDisposition | None:
+    """The ``retry`` value for an attempt of *call_id* that ended in *error*.
+
+    Called by a record site with the exception its own ``except`` clauses
+    caught (never :func:`sys.exception`, which can hold an exception the
+    attempt did not raise). ``None`` when the attempt succeeded. A
+    :class:`BaseException` that is not an :class:`Exception` (a cancellation,
+    an interrupt, an abandoned stream's ``GeneratorExit``) is never caught by a
+    retry loop, so it ends the call: ``final:cancelled``. Otherwise the answer
+    comes from the retry loop running this attempt, through the same
+    :func:`_decide` the loop is about to apply, but only when that loop is the
+    call's own: an attempt whose deciding loop is another one (a host's
+    :func:`with_retries` or :func:`with_retries_stream` around an inner
+    ``retry=NO_RETRY`` or an accidental double wrap, or the loop of another
+    llmkit call whose ``on_result`` hook made this call) gets ``None``,
+    because llmkit cannot know what that loop will do with the error.
+
+    *yielded_any* is true when a stream attempt had already yielded something
+    to its consumer, exactly as the stream loop counts it.
+    """
+    if error is None:
+        return None
+    if not isinstance(error, Exception):
+        return "final:cancelled"
+    scope = _retry_scope.get()
+    if scope is None or scope.task is not asyncio.current_task():
+        return None
+    state = scope.state
+    if state is None or call_id is None or state.owner != call_id:
+        return None
+    return _decide(
+        state.policy, state.attempt, state.validation_failures, error, yielded_any=yielded_any
+    )
 
 
 class RetryProgressCallback(Protocol):
@@ -613,13 +690,14 @@ async def handle_retry_failure(
         await asyncio.sleep(random.uniform(0, ceiling))
 
 
-async def with_retries_stream[T](
+async def owned_retries_stream[T](
     attempt_factory: Callable[[int], AsyncGenerator[T]],
     *,
     policy: RetryPolicy,
     label: str,
     surface: str,
     warn_stacklevel: int = 2,
+    owner: str | None = None,
 ) -> AsyncGenerator[T]:
     """:func:`with_retries` for a stream: retry only *before* the first chunk.
 
@@ -675,6 +753,12 @@ async def with_retries_stream[T](
     A pre-yield validation failure consumes the same persistent validation
     allowance as a buffered call. Once anything has been yielded, no error is
     replayed, even if its type is explicitly configured as retryable.
+
+    This is the loop itself; :func:`with_retries_stream` is its public face.
+    *owner* is the ``call_id`` of the stream function whose own loop this is,
+    so that call's attempt records can report the loop's decision (see
+    :func:`retry_disposition`); a host's loop (the public function) passes
+    ``None``.
     """
     tag = label
     # Nested-retry guard, mirroring :func:`with_retries`: when an outer llmkit
@@ -714,12 +798,13 @@ async def with_retries_stream[T](
                 )
             raise
 
-    validation_failures = 0
     ledger = _CallLedger()
-    token = _retry_scope.set(_RetryScope(ledger))
+    state = _LoopState(policy, owner)
+    token = _retry_scope.set(_RetryScope(ledger, state))
     try:
         for attempt in range(1, policy.max_attempts + 1):
             ledger.begin_pass()
+            state.attempt = attempt
             yielded_any = False
             try:
                 async with aclosing(attempt_factory(attempt)) as attempt_stream:
@@ -729,27 +814,13 @@ async def with_retries_stream[T](
                         try:
                             yield chunk
                         finally:
-                            # The loop's one ledger, so a call the attempt
-                            # prepares after this chunk is counted by it too.
-                            token = _retry_scope.set(_RetryScope(ledger))
+                            # The loop's one ledger and state, so a call the
+                            # attempt prepares after this chunk is counted by
+                            # it too, and its record reads this attempt.
+                            token = _retry_scope.set(_RetryScope(ledger, state))
                 return
             except Exception as exc:
-                is_validation = _retry_class(exc, policy)
-                if yielded_any or is_validation is None:
-                    raise
-                if is_validation:
-                    validation_failures += 1
-                if attempt >= policy.max_attempts or (
-                    is_validation and validation_failures >= policy.validation_max_attempts
-                ):
-                    _ = report(
-                        logger,
-                        logging.ERROR,
-                        "%s: stopped after %d attempts: %s",
-                        tag,
-                        attempt,
-                        exc,
-                    )
+                if not _stop_or_continue(state, exc, tag, yielded_any=yielded_any):
                     raise
                 await handle_retry_failure(
                     tag=tag,
@@ -762,6 +833,46 @@ async def with_retries_stream[T](
                 )
     finally:
         _retry_scope.reset(token)
+
+
+async def with_retries_stream[T](
+    attempt_factory: Callable[[int], AsyncGenerator[T]],
+    *,
+    policy: RetryPolicy,
+    label: str,
+    surface: str,
+    warn_stacklevel: int = 2,
+) -> AsyncGenerator[T]:
+    """:func:`with_retries` for a stream: retry only *before* the first chunk.
+
+    *attempt_factory* is called with the 1-based attempt number and returns one
+    attempt's async generator; each attempt is a distinct call (and, for the
+    call functions, its own log record). Everything before the first chunk
+    follows ``policy``'s total ceiling and validation sublimit; once any chunk
+    has reached the consumer a failure propagates unretried, because a
+    partially consumed stream cannot be restarted. A factory that calls a
+    stream function afresh on each attempt joins one logical call: one
+    ``call_id``, a rising ``attempt``, and a response cache read on the first
+    attempt only. A loop nested in this one's task collapses to a single pass.
+
+    *surface* names the caller in the double-wrap warning, *label* tags the
+    warning and the ``"%s: stopped after %d attempts: %s"`` exhaustion line,
+    and *warn_stacklevel* is the warning's stack level as seen from the
+    consumer's ``async for`` (``2`` when it iterates this generator directly).
+    The loop is :func:`owned_retries_stream`, which documents the mechanics.
+    """
+    async with aclosing(
+        owned_retries_stream(
+            attempt_factory,
+            policy=policy,
+            label=label,
+            surface=surface,
+            # This frame sits between the loop and the consumer.
+            warn_stacklevel=warn_stacklevel + 1,
+        )
+    ) as stream:
+        async for chunk in stream:
+            yield chunk
 
 
 def _retry_class(error: BaseException, policy: RetryPolicy) -> bool | None:
@@ -789,6 +900,89 @@ def _retry_class(error: BaseException, policy: RetryPolicy) -> bool | None:
     if explicit or is_transport:
         return False
     return None
+
+
+def cache_hit_disposition(
+    error: BaseException | None, *, rejected: bool
+) -> RetryDisposition | None:
+    """The ``retry`` value for a response-cache hit the caller's hook judged.
+
+    A hit is served above the call's own retry loop, so no loop decides it:
+    a hit the hook *rejected* is followed by another try of the call (the
+    single-flight leader's entry, or the live attempt), so it reads
+    ``retrying``; an accepted hit (*error* ``None``) reads ``None``; a
+    cancellation reads ``final:cancelled``. Any other exception from the hook
+    ends the call unless a retry loop is already running in this task (a
+    host's, or an enclosing llmkit call's), which may try again: then
+    ``None``, as for any attempt under a loop other than the call's own.
+    """
+    if error is None:
+        return None
+    if not isinstance(error, Exception):
+        return "final:cancelled"
+    if rejected:
+        return "retrying"
+    return None if _in_active_retry_scope() else "final:not_retryable"
+
+
+def _decide(
+    policy: RetryPolicy,
+    attempt: int,
+    validation_failures: int,
+    error: Exception,
+    *,
+    yielded_any: bool = False,
+) -> RetryDisposition:
+    """Whether a retry loop tries again after *error*, and if not, why.
+
+    The one stop-or-retry rule both loops apply and every attempt record
+    reports. *attempt* is the 1-based pass that failed and
+    *validation_failures* the validation failures retried before it; this
+    failure is counted here. In order: an error outside both retry classes is
+    ``final:not_retryable``; a retryable error after a stream yielded output
+    is ``final:output_streamed`` (a consumed stream cannot be replayed); the
+    total ceiling spent is ``final:attempts_exhausted``; the validation
+    allowance spent is ``final:validation_exhausted``; anything else is
+    ``retrying``. A pure function: an exception raised again on a later pass
+    is classified afresh.
+    """
+    is_validation = _retry_class(error, policy)
+    if is_validation is None:
+        return "final:not_retryable"
+    if yielded_any:
+        return "final:output_streamed"
+    if attempt >= policy.max_attempts:
+        return "final:attempts_exhausted"
+    if is_validation and validation_failures + 1 >= policy.validation_max_attempts:
+        return "final:validation_exhausted"
+    return "retrying"
+
+
+def _stop_or_continue(
+    state: _LoopState, error: Exception, tag: str, *, yielded_any: bool = False
+) -> bool:
+    """Apply :func:`_decide` for a loop: ``True`` to retry, ``False`` to re-raise.
+
+    A retry charges a validation failure to the state; an exhausted budget
+    logs the ``"%s: stopped after %d attempts: %s"`` line first.
+    """
+    decision = _decide(
+        state.policy, state.attempt, state.validation_failures, error, yielded_any=yielded_any
+    )
+    if decision == "retrying":
+        if _retry_class(error, state.policy):
+            state.validation_failures += 1
+        return True
+    if decision in ("final:attempts_exhausted", "final:validation_exhausted"):
+        _ = report(
+            logger,
+            logging.ERROR,
+            "%s: stopped after %d attempts: %s",
+            tag,
+            state.attempt,
+            error,
+        )
+    return False
 
 
 async def with_retries[T](
@@ -831,6 +1025,26 @@ async def with_retries[T](
         The last failure when either applicable limit is exhausted, or an
         ineligible error immediately.
     """
+    # The warning names the caller's line: this frame is one more above it.
+    return await owned_retries(fn, policy=policy, label=label, warn_stacklevel=3)
+
+
+async def owned_retries[T](
+    fn: Callable[[], Awaitable[T]],
+    *,
+    policy: RetryPolicy,
+    label: str | None,
+    owner: str | None = None,
+    warn_stacklevel: int = 2,
+) -> T:
+    """The loop behind :func:`with_retries`, which documents its behaviour.
+
+    *owner* is the ``call_id`` of the call function whose own loop this is,
+    so that call's attempt records can report the loop's decision (see
+    :func:`retry_disposition`); a host's loop (the public function) passes
+    ``None``. *warn_stacklevel* is the double-wrap warning's stack level from
+    here; the default names the line that awaits this function.
+    """
     tag = label or "retry"
     if _in_active_retry_scope():
         if policy.max_attempts > 1:
@@ -841,37 +1055,23 @@ async def with_retries[T](
                 + "drive retries from an outer wrapper around a call function, opt "
                 + "the inner call out with retry=NO_RETRY.",
                 RuntimeWarning,
-                stacklevel=2,
+                stacklevel=warn_stacklevel,
             )
         return await fn()
 
     attempt = 0
-    validation_failures = 0
     ledger = _CallLedger()
-    token = _retry_scope.set(_RetryScope(ledger))
+    state = _LoopState(policy, owner)
+    token = _retry_scope.set(_RetryScope(ledger, state))
     try:
         while True:
             attempt += 1
             ledger.begin_pass()
+            state.attempt = attempt
             try:
                 return await fn()
             except Exception as error:
-                is_validation = _retry_class(error, policy)
-                if is_validation is None:
-                    raise
-                if is_validation:
-                    validation_failures += 1
-                if attempt >= policy.max_attempts or (
-                    is_validation and validation_failures >= policy.validation_max_attempts
-                ):
-                    _ = report(
-                        logger,
-                        logging.ERROR,
-                        "%s: stopped after %d attempts: %s",
-                        tag,
-                        attempt,
-                        error,
-                    )
+                if not _stop_or_continue(state, error, tag):
                     raise
                 await handle_retry_failure(
                     tag=tag,

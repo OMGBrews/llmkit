@@ -66,6 +66,7 @@ YAML_KEYS: tuple[str, ...] = (
     "process_id",
     "call_id",
     "attempt",
+    "retry",
     "repairs",
     "cache_hit",
     "source_call_id",
@@ -122,6 +123,18 @@ INDEX_KEYS: tuple[str, ...] = (
     "transport",
     "format_version",
     "llmkit_version",
+    "retry",
+)
+
+#: Every value the ``retry`` key can hold.
+RETRY_VALUES: tuple[str | None, ...] = (
+    None,
+    "retrying",
+    "final:attempts_exhausted",
+    "final:validation_exhausted",
+    "final:not_retryable",
+    "final:output_streamed",
+    "final:cancelled",
 )
 
 #: Index keys that are flat copies of a count in the YAML body's ``usage``.
@@ -278,7 +291,13 @@ def check_contract(record: DiskRecord) -> None:
         line_2 += f" repairs={body['repairs']}"
     if body["cache_hit"]:
         line_2 += " cache=hit"
+    if body["retry"] is not None:
+        line_2 += f" retry={body['retry']}"
     assert record.header[1] == line_2
+    # A successful attempt carries no disposition; a value is always one of
+    # the documented ones.
+    assert body["error"] is not None or body["retry"] is None, body["retry"]
+    assert body["retry"] in RETRY_VALUES, body["retry"]
 
     assert tuple(record.index) == INDEX_KEYS, set(record.index) ^ set(INDEX_KEYS)
     assert record.index["file"] == record.path.name

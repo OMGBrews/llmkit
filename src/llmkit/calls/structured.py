@@ -49,7 +49,7 @@ from llmkit.logging.record import RequestSnapshot
 from llmkit.options import UNSET, LLMCallOptions, Unset
 from llmkit.providers import LLMProviderInterface, Provider
 from llmkit.rate_limiting import begin_queue_wait, current_queue_wait_ms
-from llmkit.retry import RetryPolicy
+from llmkit.retry import RetryDisposition, RetryPolicy, retry_disposition
 from llmkit.run_scope import get_run_id
 from llmkit.sync import run_sync
 from llmkit.tools import TokenUsage
@@ -238,7 +238,9 @@ async def structured_llm_call[T: BaseModel](
             ones (``LLM_RECOVERABLE_ERRORS``) are retried per *retry* first,
             then re-raised on exhaustion; non-transient ones propagate
             immediately. The log is still written on every attempt with the
-            error recorded.
+            error recorded, and its ``retry`` key says whether the call tried
+            again or stopped there (see
+            :attr:`~llmkit.logging.LLMCallRecord.retry`).
     """
     # First execution owns the baseline; transport and records get separate copies.
     prompt = snapshot_prompt(prompt)
@@ -281,6 +283,8 @@ async def structured_llm_call[T: BaseModel](
         cost: float | None = None
         usage: TokenUsage | None = None
         error: str | None = None
+        # The exception this attempt raised, for the record's ``retry``.
+        failure: BaseException | None = None
         diagnostics: OutputLimitDiagnostics | None = None
         partial_text: str | None = None
         native_finish_reason: str | None = None
@@ -334,6 +338,7 @@ async def structured_llm_call[T: BaseModel](
             # names the underlying error, as the other lanes do, the way the
             # retry layer classifies it.
             error = error_text(underlying_provider_error(exc))
+            failure = exc
             finish_reason = failed_finish_reason(exc, finish_reason)
             if isinstance(exc, OutputLimitError):
                 # ``None`` for a directly constructed error: no fields logged.
@@ -370,6 +375,7 @@ async def structured_llm_call[T: BaseModel](
             # The finalizer captures and submits without waiting while this
             # cancellation unwinds. Delivery can finish later or be dropped.
             error = error_text(exc)
+            failure = exc
             raise
         finally:
             duration_ms = (time.monotonic() - start_t) * 1000
@@ -406,6 +412,7 @@ async def structured_llm_call[T: BaseModel](
                     served_service_tier=tiers.served,
                     transport=record_transport(),
                     finish_reason=finish_reason,
+                    retry=retry_disposition(failure, call_id=call_id),
                 )
             )
 
@@ -415,6 +422,7 @@ async def structured_llm_call[T: BaseModel](
             policy=args.retry,
             tag=label or feature,
             validation_retry_on=result_validation_budget(args.retry),
+            call_id=call_id,
         )
 
     async def _record_hit(
@@ -423,6 +431,7 @@ async def structured_llm_call[T: BaseModel](
         started_at: datetime,
         start_t: float,
         rejection: BaseException | None,
+        retry: RetryDisposition | None,
     ) -> None:
         nonlocal attempt_count
         # The hit is a pass of this logical call (an enclosing ``with_retries``
@@ -457,6 +466,7 @@ async def structured_llm_call[T: BaseModel](
                 source_call_id=source_call_id,
                 requested_service_tier=requested_tier(args),
                 transport=record_transport(),
+                retry=retry,
             )
         )
 

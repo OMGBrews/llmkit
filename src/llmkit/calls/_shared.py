@@ -14,9 +14,9 @@ its own provider and options):
   joins the loop's logical call — for the text, streamed text and structured
   families; the two tool families call :func:`resolve_call`, run their own
   guards, and then claim, so a refused call counts no attempt;
-* :func:`run_with_policy` — the :func:`~llmkit.retry.with_retries` invocation,
-  which differs between families only in which errors are charged to the
-  validation budget;
+* :func:`run_with_policy` — the call's own retry loop (the loop behind
+  :func:`~llmkit.retry.with_retries`), which differs between families only in
+  which errors are charged to the validation budget;
 * :func:`run_cached` — the response-cache read-through around that pass, for
   the two buffered families that read the cache, and :func:`cache_and_key` —
   whether a call reads the cache at all, which the streamed text family shares
@@ -28,7 +28,9 @@ its own provider and options):
   model/provider resolution every family records;
 * :func:`error_text` — the ``error`` string every family records for a failed
   attempt; :func:`record_transport` and :func:`failed_finish_reason` — the
-  ``transport`` and a failed attempt's ``finish_reason`` every family records;
+  ``transport`` and a failed attempt's ``finish_reason`` every family records
+  (its ``retry`` comes from :func:`~llmkit.retry.retry_disposition`, or
+  :func:`~llmkit.retry.cache_hit_disposition` for a cache hit);
 * :func:`parse_tool_calls` — narrowing a round's raw provider tool calls,
   shared by the buffered and streaming tool surfaces so the salvage contract
   (well-formed calls survive a partly malformed round) is written once.
@@ -92,7 +94,14 @@ from llmkit.options import (
 )
 from llmkit.providers import LLMProviderInterface, Provider, coerce_call_provider
 from llmkit.providers.base import active_config, client_configured
-from llmkit.retry import RetryPolicy, claim_logical_call, count_extra_attempt, with_retries
+from llmkit.retry import (
+    RetryDisposition,
+    RetryPolicy,
+    cache_hit_disposition,
+    claim_logical_call,
+    count_extra_attempt,
+    owned_retries,
+)
 from llmkit.tools import TokenUsage, ToolCall, ToolDefinition, tool_result_message
 
 # One logger for the whole call surface, named explicitly rather than via
@@ -493,6 +502,7 @@ async def run_with_policy[T](
     policy: RetryPolicy,
     tag: str,
     validation_retry_on: tuple[type[BaseException], ...],
+    call_id: str,
 ) -> T:
     """Run *attempt* under the call's retry budget.
 
@@ -501,11 +511,15 @@ async def run_with_policy[T](
     Note that this is one pass of the retry loop, not one attempt: each attempt
     is its own logged call, because the loop wraps the logging call functions
     rather than living inside them.
+
+    *call_id* names the call as this loop's owner, so each attempt's record
+    can report the loop's decision (:func:`~llmkit.retry.retry_disposition`).
     """
-    return await with_retries(
+    return await owned_retries(
         attempt,
         policy=dataclasses.replace(policy, validation_retry_on=validation_retry_on),
         label=tag,
+        owner=call_id,
     )
 
 
@@ -548,7 +562,10 @@ async def run_cached[T](
     encode: Callable[[T], str | None],
     decode: Callable[[str], T],
     on_result: Callable[[T], object] | None,
-    record_hit: Callable[[T, str | None, datetime, float, BaseException | None], Awaitable[None]],
+    record_hit: Callable[
+        [T, str | None, datetime, float, BaseException | None, RetryDisposition | None],
+        Awaitable[None],
+    ],
 ) -> T:
     """Run *run* (the call's whole retry pass) through the response cache.
 
@@ -567,7 +584,8 @@ async def run_cached[T](
     called with the decoded answer, the ``call_id`` of the call that paid for
     it, the pass's start time (wall clock, then monotonic: the lookup for the
     first entry, the end of the rejected pass for the next), and the exception
-    the hook raised (``None`` when it accepted the answer).
+    the hook raised (``None`` when it accepted the answer), and the record's
+    ``retry`` value (:func:`~llmkit.retry.cache_hit_disposition`).
 
     Every entry the hook sees is a pass of the call with its own record, so a
     rejected entry is recorded too, with the hook's own exception rather than
@@ -626,7 +644,14 @@ async def run_cached[T](
                 if rejected:
                     # The live attempt that follows takes the next number.
                     count_extra_attempt(call_id)
-                await record_hit(result, entry.call_id, started_at, start_t, exc)
+                await record_hit(
+                    result,
+                    entry.call_id,
+                    started_at,
+                    start_t,
+                    exc,
+                    cache_hit_disposition(exc, rejected=rejected),
+                )
                 # A later pass (the single-flight leader's entry) is timed
                 # from here, not from the lookup this pass already covered.
                 started_at = datetime.now(UTC)
@@ -634,7 +659,7 @@ async def run_cached[T](
                 if rejected and not isinstance(exc, ResultValidationError):
                     raise ResultValidationError(str(exc)) from exc
                 raise
-        await record_hit(result, entry.call_id, started_at, start_t, None)
+        await record_hit(result, entry.call_id, started_at, start_t, None, None)
         return result
 
     # A pass re-run by an enclosing ``with_retries`` loop exists because the
@@ -925,6 +950,7 @@ def build_text_record(
     requested_service_tier: str | None = None,
     served_service_tier: str | None = None,
     requests: list[RequestSnapshot] | None = None,
+    retry: RetryDisposition | None = None,
 ) -> LLMCallRecord:
     """Build the ``LLMCallRecord`` for a plain-text/stream call.
 
@@ -959,7 +985,10 @@ def build_text_record(
     attempt's first wire frame arrived, recorded as ``first_chunk_ms`` from
     ``start_t``; ``None`` (every buffered call, every hit) records ``None``.
     ``requested_service_tier`` and ``served_service_tier`` are the attempt's
-    tiers (see :class:`~llmkit.logging.LLMCallRecord`).
+    tiers (see :class:`~llmkit.logging.LLMCallRecord`). ``retry`` is the
+    retry layer's disposition of a failed attempt, from
+    :func:`~llmkit.retry.retry_disposition` (an attempt) or
+    :func:`~llmkit.retry.cache_hit_disposition` (a hit).
 
     Building is separate from recording on purpose: the buffered path hands
     the record to :func:`~llmkit.capture.record_call_async` for bounded waiting,
@@ -1005,6 +1034,7 @@ def build_text_record(
         served_service_tier=served_service_tier,
         transport=record_transport(),
         finish_reason=finish_reason,
+        retry=retry,
     )
 
 

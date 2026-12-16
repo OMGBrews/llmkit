@@ -92,13 +92,13 @@ _GUIDE_TEXT = """\
 
 For record format version {format_version}; check each record's `format_version`.
 
-- **One `.yaml` file is one attempt.** Attempts share a `call_id`. A call failed only
-  if its highest `attempt` ended in error. An earlier `ERROR` can precede a successful retry.
+- **One `.yaml` file is one attempt.** Attempts share a `call_id`. A failed attempt's `retry` is
+  `final:<reason>` where its call failed, else `retrying` (last, if cut off in a wait). If null or
+  missing (another retry loop, an older file), a call failed if its highest `attempt` is an error.
 - **Header line 1**, the verdict: `# ok|ERROR | feature/label | model | schema | <ms>ms | $<cost>`.
   `$?` means no cost estimate (no completion arrived, an unpriced model, a stream without usage).
-- **Header line 2** gives start time, `call=<first 8 of call_id> attempt=<n>`,
-  `repairs=<n>` for re-asks (tool retries count on the attempt after the rejection)
-  and `cache=hit` for a cached answer (`source_call_id` identifies its original call).
+- **Header line 2**: start time, `call=<first 8 of call_id> attempt=<n>`, `repairs=<n>` (re-asks;
+  tool retries count on the next attempt), `cache=hit` (`source_call_id` is the original), `retry=`.
 - **The body** lists metadata, then `error`, `partial_text` (truncated, filtered or rejected
   answer), `response` (answer as data), `prompt`, `requests` and `questions` (decisions) in order.
   A `repair: true` request quotes the rejected answer and validation errors.
@@ -110,8 +110,8 @@ For record format version {format_version}; check each record's `format_version`
   `dropped` records lost unwritten, for `reason` (`select(.dropped)`). YAML names end in 8 random
   hex digits. `run_id` is null unless `run_scope`, `set_run_id` or `LLMKIT_RUN_ID` sets it.
 
-Use `head -qn1 *.yaml` for verdicts, `grep -l '^# ERROR' *.yaml` for failed attempts,
-`grep -l 'repairs=' *.yaml` for repairs. Find failed calls across generations in Bash:
+Use `head -qn1 *.yaml` for verdicts, `grep -l 'retry=final' *.yaml` for failed calls,
+`grep -l '^# ERROR' *.yaml` for failed attempts. Without `retry`, find failed calls in Bash:
 ```bash
 pattern='^index(-[0-9]{{4}}(-[0-9]{{2}}){{2}}T([0-9]{{2}}-){{3}}[0-9]{{6}})?[.]jsonl$'
 for f in index*.jsonl; do if [[ -f $f && $f =~ $pattern ]]; then cat "$f"; fi; done |
@@ -1158,6 +1158,7 @@ class LocalYamlLogSink:
             "process_id": _process_id.get(),
             "call_id": record.call_id,
             "attempt": record.attempt,
+            "retry": record.retry,
             "repairs": _repair_count(record.requests),
             "cache_hit": record.cache_hit,
             "source_call_id": record.source_call_id,
@@ -1338,8 +1339,10 @@ class LocalYamlLogSink:
         ``call=<id[:8]> attempt=<n>`` suffix so retries of one logical call
         are joinable from the file heads alone, then ``repairs=<n>`` when the
         attempt re-asked the model about a rejected answer (see
-        :func:`_repair_count`), and ``cache=hit`` after that when the response
-        cache answered the call. The first line's shape is
+        :func:`_repair_count`), ``cache=hit`` after that when the response
+        cache answered the call, and ``retry=<value>`` last when the record
+        carries the retry layer's disposition of a failed attempt
+        (:attr:`~llmkit.logging.LLMCallRecord.retry`). The first line's shape is
         pinned (``head -1`` tooling greps it); only line 2 gains suffixes.
         """
         status = "ERROR" if record.error else "ok"
@@ -1358,6 +1361,8 @@ class LocalYamlLogSink:
             correlation += f"{'' if correlation else ' |'} repairs={repairs}"
         if record.cache_hit:
             correlation += " cache=hit"
+        if record.retry is not None:
+            correlation += f"{'' if correlation else ' |'} retry={oneline(record.retry)}"
         return (
             f"# {status} | {feature}/{label} | "
             f"{model} | {schema} | "
@@ -1424,10 +1429,12 @@ class LocalYamlLogSink:
                 "total_tokens": _usage_count(record.usage, "total_tokens"),
                 "process_id": _process_id.get(),
                 "transport": record.transport,
-                # Last, after every key older readers know: the format stamps
-                # the YAML body also carries, identical values.
+                # After every key older readers know: the format stamps the
+                # YAML body also carries, identical values.
                 "format_version": RECORD_FORMAT_VERSION,
                 "llmkit_version": _installed_version(),
+                # New keys are appended after the stamps, never inserted.
+                "retry": record.retry,
             }
             # Serialize before opening so a serialization failure can't even
             # create/touch the index file. A lone surrogate (only ever inside a

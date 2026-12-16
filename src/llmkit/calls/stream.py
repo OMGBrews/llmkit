@@ -49,7 +49,12 @@ from llmkit.logging.record import RequestSnapshot
 from llmkit.options import UNSET, LLMCallOptions, Unset
 from llmkit.providers import LLMProviderInterface, Provider
 from llmkit.rate_limiting import begin_queue_wait, current_queue_wait_ms
-from llmkit.retry import RetryPolicy, with_retries_stream
+from llmkit.retry import (
+    RetryPolicy,
+    cache_hit_disposition,
+    owned_retries_stream,
+    retry_disposition,
+)
 from llmkit.run_scope import get_run_id
 from llmkit.sync import iterate_sync
 from llmkit.tools import TokenUsage
@@ -195,23 +200,28 @@ async def text_llm_call_stream(
             run_id = get_run_id()
             submit_only = False
             error: str | None = None
+            # The exception that ended the hit, for the record's ``retry``.
+            failure: BaseException | None = None
             try:
                 # A stored empty answer yields nothing, as a live empty stream
                 # does; its hit is still recorded.
                 if entry.response:
                     yield entry.response
-            except GeneratorExit:
+            except GeneratorExit as exc:
                 submit_only = True
                 error = STREAM_ABANDONED_ERROR
+                failure = exc
                 raise
             except asyncio.CancelledError as exc:
                 submit_only = True
                 error = error_text(exc)
+                failure = exc
                 raise
             except BaseException as exc:
                 # An ordinary error, or a ``KeyboardInterrupt`` / ``SystemExit``
                 # raised inside the hit: recorded, never written as clean.
                 error = error_text(exc)
+                failure = exc
                 raise
             finally:
                 record = build_text_record(
@@ -236,6 +246,7 @@ async def text_llm_call_stream(
                     cache_hit=True,
                     source_call_id=entry.call_id,
                     requested_service_tier=requested_tier(args),
+                    retry=cache_hit_disposition(failure, rejected=False),
                 )
                 # The same record-step split as ``_stream_once``, for the same
                 # reason: never suspend during close or cancellation.
@@ -274,7 +285,7 @@ async def text_llm_call_stream(
     # to the attempt generator while these frames are still live, so the
     # abandoned-stream record is written deterministically rather than at GC.
     async with aclosing(
-        with_retries_stream(
+        owned_retries_stream(
             _attempt,
             policy=args.retry,
             label=tag,
@@ -283,6 +294,7 @@ async def text_llm_call_stream(
             # and the consumer, so the double-wrap warning needs one extra
             # level to name the caller's own line rather than this one.
             warn_stacklevel=3,
+            owner=call_id,
         )
     ) as stream:
         async for chunk in stream:
@@ -385,7 +397,8 @@ async def _stream_once(
     one-attempt-one-log contract `capture_llm_log_paths` relies on). The
     record is honest about *how* the stream ended: a provider error logs
     that error, early close logs :data:`STREAM_ABANDONED_ERROR`, and
-    cancellation logs ``CancelledError``. ``call_id``/``attempt`` arrive as plain
+    cancellation logs ``CancelledError``; its ``retry`` says whether the call
+    tried again or stopped there. ``call_id``/``attempt`` arrive as plain
     parameters (this is a module-level generator with no enclosing closure,
     and ContextVars set in a generator body leak into the consumer's
     context — see the caller).
@@ -402,6 +415,10 @@ async def _stream_once(
     begin_queue_wait()
     accumulated: list[str] = []
     error: str | None = None
+    # The exception that ended this attempt, and whether it had yielded text
+    # (as the retry loop counts it), for the record's ``retry``.
+    failure: BaseException | None = None
+    yielded_any = False
     diagnostics: OutputLimitDiagnostics | None = None
     partial_text: str | None = None
     native_finish_reason: str | None = None
@@ -460,17 +477,21 @@ async def _stream_once(
                 continue
             if chunk:
                 accumulated.append(chunk)
+                yielded_any = True
                 yield chunk
-    except GeneratorExit:
+    except GeneratorExit as exc:
         submit_only = True
         error = STREAM_ABANDONED_ERROR
+        failure = exc
         raise
     except asyncio.CancelledError as exc:
         submit_only = True
         error = error_text(exc)
+        failure = exc
         raise
     except Exception as exc:
         error = error_text(exc)
+        failure = exc
         finish_reason = failed_finish_reason(exc, finish_reason)
         if isinstance(exc, OutputLimitError):
             # Unlike the buffered lane, ``response`` keeps the transcript the
@@ -495,6 +516,7 @@ async def _stream_once(
         # above, so the ``finally`` would record the stream as one the model
         # finished. Recorded as the error it is, and re-raised untouched.
         error = error_text(exc)
+        failure = exc
         raise
     finally:
         if not captured:
@@ -529,6 +551,9 @@ async def _stream_once(
             first_chunk_at=first_chunk_at,
             requested_service_tier=tiers.requested,
             served_service_tier=tiers.served,
+            # An ordinary error surfaces only while the retry loop drives
+            # this attempt, with its scope armed in this task.
+            retry=retry_disposition(failure, call_id=call_id, yielded_any=yielded_any),
         )
         if submit_only:
             # Capture and submit without awaiting or running sink I/O while

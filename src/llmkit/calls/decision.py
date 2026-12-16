@@ -56,7 +56,7 @@ from llmkit.providers import (
 )
 from llmkit.providers.base import active_config, client_configured
 from llmkit.rate_limiting import begin_queue_wait, current_queue_wait_ms
-from llmkit.retry import RetryPolicy, claim_logical_call
+from llmkit.retry import RetryPolicy, claim_logical_call, retry_disposition
 from llmkit.run_scope import get_run_id
 from llmkit.sync import run_sync
 from llmkit.tools import TokenUsage
@@ -202,7 +202,10 @@ async def decision_llm_call(
         ValueError: An invalid input, question mapping, setting, or a
             chat-only field set on ``options``.
         Any exception from the provider — transient ones are retried per
-        *retry*, others propagate immediately. Every attempt is logged.
+        *retry*, others propagate immediately. Every attempt is logged,
+        and a failed attempt's ``retry`` key says whether the call tried
+        again or stopped there (see
+        :attr:`~llmkit.logging.LLMCallRecord.retry`).
     """
     _refuse_chat_options(options)
     args = resolve_call_args(
@@ -239,6 +242,8 @@ async def decision_llm_call(
         usage: TokenUsage | None = None
         cost: float | None = None
         error: str | None = None
+        # The exception this attempt raised, for the record's ``retry``.
+        failure: BaseException | None = None
         try:
             response = await _litellm.adecide(
                 input,
@@ -275,6 +280,7 @@ async def decision_llm_call(
             # Exceptions and cancellations alike: without this a cancelled
             # attempt would record ``error=None``, a success with no answer.
             error = error_text(exc)
+            failure = exc
             raise
         finally:
             _ = await record_call_async(
@@ -298,6 +304,7 @@ async def decision_llm_call(
                     usage=usage_log_dict(usage),
                     transport=record_transport(),
                     questions=snapshot_data(question_log, "questions"),
+                    retry=retry_disposition(failure, call_id=call_id),
                 )
             )
 
@@ -311,6 +318,7 @@ async def decision_llm_call(
         # it, which a re-send cannot fix, so the default policy's validation
         # budget (LLM_SCHEMA_ERRORS) does not apply.
         validation_retry_on=(),
+        call_id=call_id,
     )
 
 

@@ -31,7 +31,7 @@ from llmkit import (
     text_llm_call,
 )
 from llmkit.rate_limiting import GlobalRateLimiter
-from llmkit.retry import with_retries
+from llmkit.retry import owned_retries
 from llmkit.testing import Reply, TransportRequest, install
 from tests.cache.conftest import CALL_MODE, cache_provider
 
@@ -163,7 +163,7 @@ async def test_a_hit_takes_no_rate_limiter_slot_and_enters_no_retry_loop() -> No
         patch.object(
             GlobalRateLimiter, "acquire_async", side_effect=GlobalRateLimiter.acquire_async
         ) as acquire,
-        patch("llmkit.calls._shared.with_retries", side_effect=with_retries) as retries,
+        patch("llmkit.calls._shared.owned_retries", side_effect=owned_retries) as retries,
     ):
         first = await text_llm_call("q", feature="f", provider=provider)
         assert (acquire.call_count, retries.call_count, acompletion.call_count) == (1, 1, 1)

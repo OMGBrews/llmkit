@@ -63,7 +63,12 @@ from llmkit.logging.record import RequestSnapshot
 from llmkit.options import UNSET, LLMCallOptions, Unset
 from llmkit.providers import LLMProviderInterface, Provider, build_provider
 from llmkit.rate_limiting import begin_queue_wait, current_queue_wait_ms
-from llmkit.retry import RetryPolicy, claim_logical_call, with_retries_stream
+from llmkit.retry import (
+    RetryPolicy,
+    claim_logical_call,
+    owned_retries_stream,
+    retry_disposition,
+)
 from llmkit.run_scope import get_run_id
 from llmkit.sync import iterate_sync
 from llmkit.tools import (
@@ -235,7 +240,7 @@ async def tool_llm_call_stream(
     # down to the attempt generator while these frames are still live, so the
     # record is written deterministically rather than at GC.
     async with aclosing(
-        with_retries_stream(
+        owned_retries_stream(
             _attempt,
             # The buffered lane's tool-argument allowance. Only a round that
             # yielded nothing can use it: the loop refuses to retry after any
@@ -249,6 +254,7 @@ async def tool_llm_call_stream(
             # and the consumer, so the warning needs one extra level to name
             # the caller's own line rather than this one.
             warn_stacklevel=3,
+            owner=call_id,
         )
     ) as stream:
         async for event in stream:
@@ -358,6 +364,10 @@ async def _stream_tools_once(
     result: ToolCallResult | None = None
     cost: float | None = None
     error: str | None = None
+    # The exception that ended this attempt as a failure, and whether it had
+    # yielded anything (as the retry loop counts it), for the record's ``retry``.
+    failure: BaseException | None = None
+    yielded_any = False
     diagnostics: OutputLimitDiagnostics | None = None
     partial_text: str | None = None
     native_finish_reason: str | None = None
@@ -417,6 +427,7 @@ async def _stream_tools_once(
                     captured = True
                 if isinstance(item, str):
                     accumulated.append(item)
+                    yielded_any = True
                     yield TextDeltaEvent(item)
                     continue
                 # The terminal transport item: the turn is assembled here, so
@@ -453,19 +464,23 @@ async def _stream_tools_once(
                     native_finish_reason,
                 )
                 completed_at = time.monotonic()
+                yielded_any = True
                 yield result
-    except GeneratorExit:
+    except GeneratorExit as exc:
         if completed_at is None:
             submit_only = True
             error = STREAM_ABANDONED_ERROR
+            failure = exc
         raise
     except asyncio.CancelledError as exc:
         if completed_at is None:
             submit_only = True
             error = error_text(exc)
+            failure = exc
         raise
     except Exception as exc:
         error = error_text(exc)
+        failure = exc
         finish_reason = failed_finish_reason(exc, finish_reason)
         if isinstance(exc, OutputLimitError):
             diagnostics = exc.diagnostics
@@ -489,6 +504,7 @@ async def _stream_tools_once(
         # above, so the ``finally`` would record the turn as a clean one.
         # Recorded as the error it is, and re-raised untouched.
         error = error_text(exc)
+        failure = exc
         raise
     finally:
         if not captured:
@@ -539,6 +555,9 @@ async def _stream_tools_once(
             first_chunk_ms=(
                 (first_chunk_at - start_t) * 1000 if first_chunk_at is not None else None
             ),
+            # An ordinary error surfaces only while the retry loop drives this
+            # attempt, with its scope armed in this task.
+            retry=retry_disposition(failure, call_id=call_id, yielded_any=yielded_any),
         )
         if submit_only:
             # Capture and submit without awaiting or running sink I/O while

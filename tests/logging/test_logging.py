@@ -119,6 +119,7 @@ def test_index_jsonl_appends_one_documented_line_per_write(tmp_path: Path) -> No
         "transport",
         "format_version",
         "llmkit_version",
+        "retry",
     }
     assert set(first.keys()) == expected_keys
     assert first["file"] == p1.name

@@ -38,7 +38,7 @@ from llmkit import (
 from llmkit.calls import STREAM_ABANDONED_ERROR
 from llmkit.capture import submit_record_call
 from llmkit.rate_limiting import GlobalRateLimiter
-from llmkit.retry import RetryPolicy, with_retries, with_retries_stream
+from llmkit.retry import RetryPolicy, owned_retries_stream, with_retries
 from llmkit.testing import Reply, TransportRequest, install
 from tests.cache.conftest import cache_provider
 
@@ -297,7 +297,7 @@ async def test_a_stream_hit_takes_no_slot_and_enters_no_retry_loop() -> None:
             GlobalRateLimiter, "acquire_async", side_effect=GlobalRateLimiter.acquire_async
         ) as acquire,
         patch(
-            "llmkit.calls.stream.with_retries_stream", side_effect=with_retries_stream
+            "llmkit.calls.stream.owned_retries_stream", side_effect=owned_retries_stream
         ) as retries,
     ):
         first = await _chunks(provider=provider)

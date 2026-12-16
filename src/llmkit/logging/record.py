@@ -244,6 +244,29 @@ class LLMCallRecord:
     lane stamps it, cache hits included (a hit under a fake reads
     ``"fake"``); it is ``None`` only on a directly constructed record. It is
     in the YAML body and the index line.
+
+    ``retry`` is the retry layer's disposition of a failed attempt, so one
+    record says whether its logical call failed there. ``"retrying"`` means
+    the call's own retry loop decided to try again (decided before the backoff
+    wait: a ``"retrying"`` attempt with no later attempt is a call cut off
+    while waiting). Every other value ends the logical call and names why:
+    ``"final:attempts_exhausted"`` (``max_attempts`` spent),
+    ``"final:validation_exhausted"`` (the validation allowance spent),
+    ``"final:not_retryable"`` (an error neither retry class covers; a
+    retryable error under ``retry=NO_RETRY`` reads
+    ``"final:attempts_exhausted"``, its one attempt spent),
+    ``"final:output_streamed"`` (a stream had already yielded output, so it
+    could not be replayed) and ``"final:cancelled"`` (a cancellation, an
+    interrupt, or an abandoned stream). A cache hit rejected by ``on_result``
+    reads ``"retrying"``: the call goes on to another try. ``retry`` is
+    ``None`` on a successful attempt, and on a failed attempt whose deciding
+    loop is not the call's own: a host's :func:`~llmkit.retry.with_retries`
+    or :func:`~llmkit.retry.with_retries_stream` (``retry=NO_RETRY`` inside
+    a host loop, or a double wrap), or the loop of another llmkit call whose
+    ``on_result`` hook made this call. llmkit cannot know what that loop does
+    with the error, so there the call failed only if its highest ``attempt``
+    ended in error. It is in the YAML body,
+    the index line and, when not ``None``, header line 2 as ``retry=<value>``.
     """
 
     started_at: datetime
@@ -279,3 +302,4 @@ class LLMCallRecord:
     transport: str | None = None
     finish_reason: str | None = None
     questions: list[dict[str, object]] | None = None
+    retry: str | None = None

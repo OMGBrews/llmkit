@@ -58,7 +58,7 @@ from llmkit.logging.record import RequestSnapshot
 from llmkit.options import UNSET, LLMCallOptions, Unset
 from llmkit.providers import LLMProviderInterface, Provider
 from llmkit.rate_limiting import begin_queue_wait, current_queue_wait_ms
-from llmkit.retry import RetryPolicy, claim_logical_call
+from llmkit.retry import RetryPolicy, claim_logical_call, retry_disposition
 from llmkit.run_scope import get_run_id
 from llmkit.sync import run_sync
 from llmkit.tools import (
@@ -227,6 +227,8 @@ async def tool_llm_call[T: BaseModel](
         result: ToolCallResult | ToolComposeResult[T] | None = None
         cost: float | None = None
         error: str | None = None
+        # The exception this attempt raised, for the record's ``retry``.
+        failure: BaseException | None = None
         diagnostics: OutputLimitDiagnostics | None = None
         partial_text: str | None = None
         native_finish_reason: str | None = None
@@ -369,6 +371,7 @@ async def tool_llm_call[T: BaseModel](
             # ``str(exc)`` is empty for a bare ``CancelledError``, so the
             # message is dropped rather than logged as ``"CancelledError: "``.
             error = error_text(exc)
+            failure = exc
             finish_reason = failed_finish_reason(exc, finish_reason)
             if isinstance(exc, OutputLimitError):
                 diagnostics = exc.diagnostics
@@ -428,6 +431,7 @@ async def tool_llm_call[T: BaseModel](
                     served_service_tier=tiers.served,
                     transport=record_transport(),
                     finish_reason=finish_reason,
+                    retry=retry_disposition(failure, call_id=call_id),
                 )
             )
 
@@ -440,6 +444,7 @@ async def tool_llm_call[T: BaseModel](
             if output_schema is None
             else compose_validation_budget(args.retry)
         ),
+        call_id=call_id,
     )
     return completed
 

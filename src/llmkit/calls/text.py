@@ -35,7 +35,7 @@ from llmkit.logging.record import RequestSnapshot
 from llmkit.options import UNSET, LLMCallOptions, Unset
 from llmkit.providers import LLMProviderInterface, Provider
 from llmkit.rate_limiting import begin_queue_wait, current_queue_wait_ms
-from llmkit.retry import RetryPolicy
+from llmkit.retry import RetryDisposition, RetryPolicy, retry_disposition
 from llmkit.run_scope import get_run_id
 from llmkit.sync import run_sync
 from llmkit.tools import TokenUsage
@@ -144,7 +144,9 @@ async def text_llm_call(
         Any exception from the LLM provider — transient ones
         (``LLM_RECOVERABLE_ERRORS``) are retried per *retry*, others
         propagate immediately. The log is still written on every attempt
-        with the error recorded.
+        with the error recorded, and its ``retry`` key says whether the call
+        tried again or stopped there (see
+        :attr:`~llmkit.logging.LLMCallRecord.retry`).
     """
     # First execution owns the baseline; transport and records get separate copies.
     prompt = snapshot_prompt(prompt)
@@ -184,6 +186,8 @@ async def text_llm_call(
         cost: float | None = None
         usage: TokenUsage | None = None
         error: str | None = None
+        # The exception this attempt raised, for the record's ``retry``.
+        failure: BaseException | None = None
         diagnostics: OutputLimitDiagnostics | None = None
         partial_text: str | None = None
         native_finish_reason: str | None = None
@@ -228,6 +232,7 @@ async def text_llm_call(
             # funnel already stamped what it sent.
             sent_temperature = _litellm.sent_temperature(sent_temperature)
             error = error_text(exc)
+            failure = exc
             finish_reason = failed_finish_reason(exc, finish_reason)
             if isinstance(exc, OutputLimitError):
                 # ``response`` stays None: the cut-off text is not an answer,
@@ -252,6 +257,7 @@ async def text_llm_call(
             # The finalizer captures and submits without waiting while this
             # cancellation unwinds. Delivery can finish later or be dropped.
             error = error_text(exc)
+            failure = exc
             raise
         finally:
             _ = await record_call_async(
@@ -282,6 +288,7 @@ async def text_llm_call(
                     requested_service_tier=tiers.requested,
                     served_service_tier=tiers.served,
                     requests=requests,
+                    retry=retry_disposition(failure, call_id=call_id),
                 )
             )
 
@@ -291,6 +298,7 @@ async def text_llm_call(
             policy=args.retry,
             tag=label or feature,
             validation_retry_on=result_validation_budget(args.retry),
+            call_id=call_id,
         )
 
     async def _record_hit(
@@ -299,6 +307,7 @@ async def text_llm_call(
         started_at: datetime,
         start_t: float,
         rejection: BaseException | None,
+        retry: RetryDisposition | None,
     ) -> None:
         nonlocal attempt_count
         # The hit is this logical call's pass, numbered like any other
@@ -327,6 +336,7 @@ async def text_llm_call(
                 cache_hit=True,
                 source_call_id=source_call_id,
                 requested_service_tier=requested_tier(args),
+                retry=retry,
             )
         )
 

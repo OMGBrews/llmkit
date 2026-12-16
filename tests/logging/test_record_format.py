@@ -68,8 +68,9 @@ async def test_every_record_and_index_line_carries_both_stamps(log_dir: Path) ->
         assert list(record.body)[:2] == ["format_version", "llmkit_version"]
         assert record.body["format_version"] == RECORD_FORMAT_VERSION
         assert record.body["llmkit_version"] == version("omg-llmkit")
-        # Last in the index line, after every key an older reader knows.
-        assert list(record.index)[-2:] == ["format_version", "llmkit_version"]
+        # On the index line the stamps follow every key that existed before
+        # them; keys added since are appended after them (``check_contract``
+        # pins the whole order), so only their values are checked here.
         assert record.index["format_version"] == record.body["format_version"]
         assert record.index["llmkit_version"] == record.body["llmkit_version"]
 
