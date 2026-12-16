@@ -1111,8 +1111,10 @@ def _outcome_errors(error: Exception) -> list[OutcomeErrorItem] | None:
     """A rejection's validation errors as plain data, without the answer.
 
     ``include_input`` and ``include_context`` are off so no item quotes the
-    rejected answer (it is already in the record); any other parse error has
-    no pydantic items and gives ``None``.
+    rejected answer (it is already in the record). ``loc`` and ``msg`` are
+    kept as pydantic wrote them, including any value or key pydantic names
+    from the answer (a union tag, a forbidden extra key). Any other parse
+    error has no pydantic items and gives ``None``.
     """
     if not isinstance(error, ValidationError):
         return None

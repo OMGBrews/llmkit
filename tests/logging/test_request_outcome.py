@@ -11,21 +11,24 @@ The counts compared with library ``8dcb5e0`` (the commit before outcomes were
 recorded) were measured there on 2026-12-16 with these same calls: a repaired
 call's validator ran 3 times and a clean call's twice, and the distinctive
 rejected answer appeared twice in a repaired call's file and once in an
-exhausted one.
+exhausted one. Where pydantic itself names a value or key from the answer in
+``msg`` or ``loc`` (a union tag, a forbidden extra key), that fragment was
+already in the file there (3 times repaired, twice exhausted, for the tag;
+twice either way for the key), and each rejected outcome adds exactly one copy.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import cast, final
+from typing import ClassVar, Literal, cast, final
 from unittest.mock import MagicMock, patch
 
 import instructor
 import pytest
 from litellm import exceptions as litellm_errors
 from litellm.types.utils import ModelResponse
-from pydantic import BaseModel, TypeAdapter, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 from llmkit import (
     NO_RETRY,
@@ -260,6 +263,52 @@ async def test_no_outcome_copies_the_rejected_answer(
     _ = await settle()
     (disk,) = read_disk(log_dir)
     assert disk.path.read_text(encoding="utf-8").count(_DISTINCTIVE) == expected_count
+
+
+class _TagA(BaseModel):
+    kind: Literal["a"]
+
+
+class _TagB(BaseModel):
+    kind: Literal["b"]
+
+
+class _Tagged(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+
+    pet: _TagA | _TagB = Field(discriminator="kind")
+
+
+@pytest.mark.parametrize(
+    ("bad_answer", "error_type", "repairs", "count_at_8dcb5e0"),
+    [
+        ('{"pet": {"kind": "' + _DISTINCTIVE + '"}}', "union_tag_invalid", 1, 3),
+        ('{"pet": {"kind": "' + _DISTINCTIVE + '"}}', "union_tag_invalid", 0, 2),
+        ('{"pet": {"kind": "a"}, "' + _DISTINCTIVE + '": 1}', "extra_forbidden", 1, 2),
+        ('{"pet": {"kind": "a"}, "' + _DISTINCTIVE + '": 1}', "extra_forbidden", 0, 2),
+    ],
+    ids=["tag-repaired", "tag-exhausted", "extra-key-repaired", "extra-key-exhausted"],
+)
+async def test_a_fragment_pydantic_names_is_kept_once_per_rejected_outcome(
+    log_dir: Path, bad_answer: str, error_type: str, repairs: int, count_at_8dcb5e0: int
+) -> None:
+    """``msg`` and ``loc`` are kept as pydantic wrote them, so a value or key
+    pydantic quotes from the answer gains exactly one copy per rejection."""
+    answers = iter([bad_answer, '{"pet": {"kind": "a"}}'])
+    with install(lambda _r: Reply.text(next(answers))), capture_llm_records() as records:
+        try:
+            _ = await llm_calls.structured_llm_call(
+                "hi", _Tagged, feature=FEATURE, retry=NO_RETRY, schema_repairs=repairs
+            )
+        except StructuredOutputError:
+            pass
+    (record,) = records
+    first = record.requests[0].get("outcome")
+    assert _rejected_types(first) == [error_type]
+    assert _DISTINCTIVE in repr(first)
+    _ = await settle()
+    (disk,) = read_disk(log_dir)
+    assert disk.path.read_text(encoding="utf-8").count(_DISTINCTIVE) == count_at_8dcb5e0 + 1
 
 
 @pytest.mark.parametrize(

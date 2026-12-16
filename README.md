@@ -1330,10 +1330,14 @@ failed and was sent back for repair, or ended the call when the repair
 allowance was spent. A rejection's `errors` lists pydantic's validation errors
 as `loc` (the field path, as a list), `msg` and `type`, one item per error, so
 a reader need not parse the wording of the next entry's re-ask. A custom
-validator's message is written verbatim in `msg`. The answer itself is not
-copied: pydantic's `input` and `ctx` are left out, and the rejected answer
-stays where it already was, quoted in the next entry's messages or, after an
-exhausted repair, in `partial_text`. `errors` is `null` for an accepted answer
+validator's message is written verbatim in `msg`. The answer is not copied:
+pydantic's `input` and `ctx` are left out, and the rejected answer stays where
+it already was, quoted in the next entry's messages or, after an exhausted
+repair, in `partial_text`. A value or key that pydantic itself puts in `msg` or
+`loc` is kept, though: a discriminated union's unmatched tag appears in `msg`,
+and a key refused by `extra="forbid"` or a `dict` field's key appears in `loc`.
+Such a fragment is already in the record, in the re-ask message and the error
+summary, and each rejected outcome adds one more copy. `errors` is `null` for an accepted answer
 and for a rejection that carried no pydantic errors.
 
 ```yaml

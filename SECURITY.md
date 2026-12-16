@@ -33,7 +33,9 @@ network service. The most security-relevant surfaces are:
   per-dispatch `requests` copy of the messages sent (including rejected
   answers that repairs send back), each structured round's validation errors
   (`requests[].outcome`, whose `msg` repeats a custom validator's message
-  verbatim but never the answer itself), the answer, `partial_text`, and error
+  verbatim, and whose `msg` or `loc` can repeat a value or key that pydantic
+  quotes from the answer, such as a union tag or a forbidden extra key, though
+  never the answer as a whole), the answer, `partial_text`, and error
   text, which can quote what the provider sent. An inline image is stored at least
   twice per attempt, so images multiply file size, unless the sink is built
   with [`max_inline_blob_bytes`](README.md#limiting-inline-images-and-files-max_inline_blob_bytes),

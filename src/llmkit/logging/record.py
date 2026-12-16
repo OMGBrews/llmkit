@@ -23,7 +23,10 @@ class OutcomeErrorItem(TypedDict):
     The three fields pydantic reports for each error, as plain data: ``loc``
     is the field path as a list, ``msg`` the message (a custom validator's
     message verbatim) and ``type`` pydantic's error type. Pydantic's ``input``,
-    ``ctx`` and ``url`` are left out, so the rejected answer is never copied.
+    ``ctx`` and ``url`` are left out, so the rejected answer is not copied. A
+    value or key pydantic itself names is kept: a discriminated union's
+    unmatched tag in ``msg``, a forbidden extra key or a ``dict`` key in
+    ``loc``.
     """
 
     loc: list[str | int]

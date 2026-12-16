@@ -38,7 +38,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   round no longer has to be read from the wording of the next entry's re-ask.
   `accepted` means the answer passed schema validation; a later `on_result`
   rejection shows in the record's `error`. No item copies the answer: pydantic's
-  `input` and `ctx` are left out. `outcome` is `null` on text, tool and compose
+  `input` and `ctx` are left out, though a value or key pydantic itself names
+  in `msg` or `loc` (a union tag, a forbidden extra key) is kept. `outcome` is `null` on text, tool and compose
   entries, a send that failed, was filtered or truncated, the refused send of a
   temperature reissue, and a response with no choices; the YAML sink writes it
   as `null` on every entry that lacks it. The key is optional on
