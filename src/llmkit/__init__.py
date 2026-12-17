@@ -116,6 +116,8 @@ from llmkit.logging import (
     LoggingFailure,
     LoggingHealth,
     LogSink,
+    OutcomeErrorItem,
+    RequestOutcome,
     RequestSnapshot,
     configure_llm_logging,
     default_log_dir,
@@ -204,6 +206,8 @@ __all__ = [
     # Logging
     "LLMCallRecord",
     "RequestSnapshot",
+    "RequestOutcome",
+    "OutcomeErrorItem",
     "LogSink",
     "LocalYamlLogSink",
     "configure_llm_logging",

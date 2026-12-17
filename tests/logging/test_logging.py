@@ -543,7 +543,14 @@ def test_prepared_request_history_persists_only_in_yaml(tmp_path: Path) -> None:
     assert path is not None
     document = cast("dict[str, object]", yaml.safe_load(path.read_text()))
     assert document["prompt"] == "original"
-    assert document["requests"] == history
+    # The sink writes the optional ``outcome`` key on every entry, ``null``
+    # when the snapshot lacks it, after the four original keys.
+    assert document["requests"] == [{**entry, "outcome": None} for entry in history]
+    written = cast("list[dict[str, object]]", document["requests"])
+    assert [list(entry) for entry in written] == [
+        ["messages", "tools", "repair", "settings", "outcome"]
+    ] * 2
+    assert "outcome" not in history[0]
     index = cast("dict[str, object]", json.loads((tmp_path / "index.jsonl").read_text()))
     assert "requests" not in index
     assert "messages" not in index
