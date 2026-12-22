@@ -1257,9 +1257,10 @@ conversation list, including on tool repair attempts. `requests` is an ordered
 list of detached `RequestSnapshot` dictionaries for that record's attempt.
 Join records by `call_id` and `attempt` to read the invocation's history. Each
 entry has `messages` as prepared for LiteLLM, offered wire `tools`, a `repair`
-flag, and a `settings` mapping. The settings allowlist covers the routed
-model, stream flag, temperature, max tokens, reasoning effort, timeout, tool
-choice, response-format/schema data and `additional_drop_params`. It also
+flag, a `settings` mapping and an `outcome`, described below. The settings
+allowlist covers the routed model, stream flag, temperature, max tokens,
+reasoning effort, timeout, tool choice, response-format/schema data and
+`additional_drop_params`. It also
 includes `parallel_tool_calls`, `service_tier` and `speed` when present, as
 prepared for LiteLLM. For example, Anthropic's `default` tier appears as
 `service_tier: standard_only`.
@@ -1285,9 +1286,8 @@ The YAML body carries this history; the compact `index.jsonl` does not.
 `repairs` counts the requests in the attempt that re-asked the model about an
 answer it rejected, so a record whose verdict is `ok` still says its first
 answer was not usable. On the structured lane that is Instructor's in-call
-schema repair: the record is `ok` when a repair was accepted, its `requests`
-entry with `repair: true` quotes the rejected answer and the validation errors,
-and `repairs` is how many such rounds there were. A tool turn re-asks on a new
+schema repair: the record is `ok` when a repair was accepted, and `repairs` is
+how many such rounds there were. A tool turn re-asks on a new
 attempt instead, so the attempt whose arguments were rejected is an `ERROR`
 record with the rejected arguments in `partial_text`, and the next attempt of
 the same `call_id` has `repairs: 1`. A refused-temperature reissue repeats the
@@ -1321,6 +1321,52 @@ cannot see: there a call failed only if its highest `attempt` ended in error.
 when it is not `null`, header line 2, so `grep -l 'retry=final' *.yaml` lists
 the attempt that ended each failed call, except a call cut off during a
 backoff wait, which ends on a `retrying` attempt with no later attempt.
+
+Each structured-output `requests` entry whose answer reached the schema check
+says how that round ended, in `outcome`. `status: accepted` means the answer
+passed schema validation; an `on_result` hook that then rejects the parsed
+value shows in the record's `error`, not here. `status: rejected` means it
+failed and was sent back for repair, or ended the call when the repair
+allowance was spent. A rejection's `errors` lists pydantic's validation errors
+as `loc` (the field path, as a list), `msg` and `type`, one item per error, so
+a reader need not parse the wording of the next entry's re-ask. A custom
+validator's message is written verbatim in `msg`. The answer is not copied:
+pydantic's `input` and `ctx` are left out, and the rejected answer stays where
+it already was, quoted in the next entry's messages or, after an exhausted
+repair, in `partial_text`. A value or key that pydantic itself puts in `msg` or
+`loc` is kept, though: a discriminated union's unmatched tag appears in `msg`,
+and a key refused by `extra="forbid"` or a `dict` field's key appears in `loc`.
+Such a fragment is already in the record, in the re-ask message and the error
+summary, and each rejected outcome adds one more copy. `errors` is `null` for an accepted answer
+and for a rejection that carried no pydantic errors.
+
+```yaml
+requests:
+- messages: [...]
+  tools: []
+  repair: false
+  settings: {...}
+  outcome:
+    status: rejected
+    errors:
+    - loc: [n]
+      msg: Field required
+      type: missing
+- messages: [...]
+  repair: true
+  ...
+  outcome:
+    status: accepted
+    errors: null
+```
+
+`outcome` is `null` on every entry where no answer was judged: text, tool and
+compose-lane entries (a rejected tool round is its own `ERROR` record), a send
+that failed, was filtered or was truncated, the refused send of a temperature
+reissue (the reissue that was answered carries the outcome), and a response
+with no choices. The YAML sink writes the key on every entry, `null` when it
+is absent, so a `RequestSnapshot` built with only the four keys above is still
+valid. The exported `RequestOutcome` and `OutcomeErrorItem` types describe it.
 
 ### The record format is a versioned contract
 

@@ -5,18 +5,49 @@ internal dependency direction obvious — record <- sink <- local_yaml <-
 registry.
 """
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from llmkit._types import ChatMessage, ReasoningEffort
 
 # Compact append-only summary sibling to the per-call YAML files: one JSON
 # line per call, so cross-call scans don't have to glob + parse every YAML.
 INDEX_FILENAME = "index.jsonl"
+
+
+class OutcomeErrorItem(TypedDict):
+    """One validation error of a rejected structured-output round.
+
+    The three fields pydantic reports for each error, as plain data: ``loc``
+    is the field path as a list, ``msg`` the message (a custom validator's
+    message verbatim) and ``type`` pydantic's error type. Pydantic's ``input``,
+    ``ctx`` and ``url`` are left out, so the rejected answer is not copied. A
+    value or key pydantic itself names is kept: a discriminated union's
+    unmatched tag in ``msg``, a forbidden extra key or a ``dict`` key in
+    ``loc``.
+    """
+
+    loc: list[str | int]
+    msg: str
+    type: str
+
+
+class RequestOutcome(TypedDict):
+    """How the schema check judged the answer one dispatch received.
+
+    ``status`` is ``"accepted"`` when the answer passed schema validation and
+    ``"rejected"`` when it failed and either prompted an in-call repair or
+    exhausted the repair allowance. ``accepted`` says nothing about later
+    checks: an ``on_result`` hook that rejects the parsed value shows in the
+    record's ``error``. ``errors`` lists a rejection's validation errors, and
+    is ``None`` for an accepted answer or a rejection that carried no pydantic
+    errors.
+    """
+
+    status: Literal["accepted", "rejected"]
+    errors: list[OutcomeErrorItem] | None
 
 
 class RequestSnapshot(TypedDict):
@@ -29,12 +60,21 @@ class RequestSnapshot(TypedDict):
     and ``stream_options.include_usage``. It never includes credentials, raw
     provider kwargs or a provider's non-numeric ``timeout`` object. History
     covers repairs and temperature reissues but excludes SDK-internal activity.
+
+    ``outcome`` is the verdict on the answer this dispatch received, written
+    on structured-output calls once the schema check has judged it (see
+    :class:`RequestOutcome`). It is ``None`` or absent where no answer was
+    judged: tool-lane, compose-lane and text entries, a send that failed or
+    was filtered, the refused send of a temperature reissue, and a response
+    with no choices. The key is optional so a four-key snapshot stays valid;
+    the YAML sink writes it as ``null`` when absent.
     """
 
     messages: list[dict[str, object]]
     tools: list[dict[str, object]]
     repair: bool
     settings: dict[str, object]
+    outcome: NotRequired[RequestOutcome | None]
 
 
 @dataclass(frozen=True)
@@ -64,7 +104,9 @@ class LLMCallRecord:
 
     ``requests`` is an ordered list of detached prepared requests in this
     outer attempt. Each entry has ``messages``, wire ``tools``, a ``repair``
-    flag and allowlisted ``settings``. Instructor repairs and temperature
+    flag, allowlisted ``settings`` and, on structured-output calls, an
+    ``outcome`` saying whether the schema check accepted or rejected that
+    round's answer and why. Instructor repairs and temperature
     reissues each add an entry. An entry means llmkit attempted dispatch,
     including failed, cancelled or abandoned dispatches; it does not prove
     remote receipt or expose SDK-internal retries/transformations. Cache hits

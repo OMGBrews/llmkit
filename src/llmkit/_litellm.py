@@ -80,6 +80,7 @@ from instructor.core.exceptions import (
     InstructorRetryException,
     ResponseParsingError,
 )
+from instructor.core.hooks import Hooks
 from litellm import CustomStreamWrapper
 from litellm.exceptions import BadRequestError, NotFoundError
 from litellm.types.utils import Delta, ModelResponse, ModelResponseStream, StreamingChoices, Usage
@@ -132,7 +133,7 @@ from llmkit.exceptions import (
     underlying_provider_error,
     validation_failure_summary,
 )
-from llmkit.logging.record import RequestSnapshot
+from llmkit.logging.record import OutcomeErrorItem, RequestOutcome, RequestSnapshot
 from llmkit.options import DEFAULT_SCHEMA_REPAIRS
 from llmkit.providers import LLMProviderInterface, build_provider
 from llmkit.rate_limiting import GlobalRateLimiter
@@ -983,6 +984,14 @@ class _Invocations:
     each schema-repair re-ask); ``last_usage`` is the last send's own counts.
     A count or cost is ``None`` only when no send reported it — unlike
     instructor's own usage tally, which starts from zeros.
+
+    ``answered_request`` is the ``requests`` entry of the dispatch whose answer
+    the current invocation handed to instructor, with ``answered_response``
+    the rendered completion; both are ``None`` until an invocation's send has
+    returned and passed :func:`raise_for_finish`, so a send that raised leaves
+    nothing to judge and the previous round's entry is never judged twice.
+    :meth:`mark_rejected` and :meth:`mark_accepted` write the round's
+    ``outcome`` onto that entry.
     """
 
     count: int = 0
@@ -993,6 +1002,25 @@ class _Invocations:
     usage: WireUsage = field(default_factory=WireUsage)
     last_usage: WireUsage = field(default_factory=WireUsage)
     cost: float | None = None
+    answered_request: RequestSnapshot | None = None
+    answered_response: ModelResponse | None = None
+
+    def mark_rejected(self, error: Exception, **_metadata: object) -> None:
+        """Instructor's ``parse:error`` handler: the answered round was rejected.
+
+        Instructor swallows a handler's exception with a warning, so this does
+        nothing that can raise on odd input. A response with no choices is not
+        a judged answer and keeps no outcome.
+        """
+        entry = self.answered_request
+        if entry is None or _is_no_choice_error(error, self.answered_response):
+            return
+        entry["outcome"] = RequestOutcome(status="rejected", errors=_outcome_errors(error))
+
+    def mark_accepted(self) -> None:
+        """Record that instructor accepted the answered round's answer."""
+        if self.answered_request is not None:
+            self.answered_request["outcome"] = RequestOutcome(status="accepted", errors=None)
 
     def record_send(self, usage: WireUsage, cost: float | None) -> None:
         """Add one returned send's counts and cost to the in-call totals."""
@@ -1038,6 +1066,8 @@ async def _instructor_completion(
     if strict:
         _stricten_json_schema_response_format(kwargs)
     invocations.count += 1
+    invocations.answered_request = None
+    invocations.answered_response = None
     messages = kwargs.get("messages")
     call = replace(
         call,
@@ -1066,9 +1096,32 @@ async def _instructor_completion(
         cost=invocations.cost,
         include_truncation=False,
     )
-    return _render_model_response(
+    rendered = _render_model_response(
         response, invocations.cache_usage, invocations.cost, invocations.usage
     )
+    # The answer goes to instructor's schema check now. A refused-temperature
+    # reissue appended two entries for this send; the last is the one answered.
+    if requests:
+        invocations.answered_request = requests[-1]
+        invocations.answered_response = rendered
+    return rendered
+
+
+def _outcome_errors(error: Exception) -> list[OutcomeErrorItem] | None:
+    """A rejection's validation errors as plain data, without the answer.
+
+    ``include_input`` and ``include_context`` are off so no item quotes the
+    rejected answer (it is already in the record). ``loc`` and ``msg`` are
+    kept as pydantic wrote them, including any value or key pydantic names
+    from the answer (a union tag, a forbidden extra key). Any other parse
+    error has no pydantic items and gives ``None``.
+    """
+    if not isinstance(error, ValidationError):
+        return None
+    return [
+        OutcomeErrorItem(loc=list(item["loc"]), msg=str(item["msg"]), type=str(item["type"]))
+        for item in error.errors(include_url=False, include_input=False, include_context=False)
+    ]
 
 
 def _stricten_json_schema_response_format(kwargs: dict[str, object]) -> None:
@@ -1730,6 +1783,11 @@ async def acompletion_structured[T: BaseModel](
         "instructor.AsyncInstructor",
         cast("object", instructor.from_litellm(completion, mode=provider.instructor_mode)),
     )
+    # Per call, so each round's verdict lands on this call's own entries.
+    # Instructor emits ``parse:error`` for every rejected answer before it
+    # re-asks or gives up; acceptance has no hook, so it is marked below.
+    hooks = Hooks()
+    hooks.on("parse:error", invocations.mark_rejected)
     async with GlobalRateLimiter.acquire_async(provider.name) as slot:
         try:
             result = await client.chat.completions.create_with_completion(
@@ -1743,6 +1801,7 @@ async def acompletion_structured[T: BaseModel](
                 # call — tenacity retrying objects mutate iteration state. The
                 # cross-call transient/validation budgets live in llmkit.retry.
                 max_retries=_schema_repair_retrying(schema_repairs),
+                hooks=hooks,
                 # Instructor 1.18 also applies this flag to the outgoing
                 # schema. Wire strictness belongs to our provider/shape guard,
                 # while the response subclass enforces strict JSON validation
@@ -1867,6 +1926,7 @@ async def acompletion_structured[T: BaseModel](
         # rewritten to the whole in-call total, so it is read back rather than
         # the last wire response.
         parsed, raw_completion = cast("tuple[object, object]", result)
+        invocations.mark_accepted()
         response = _wire_response(raw_completion)
         usage = _attempt_usage(raw_completion, invocations.usage)
         slot.record_tokens(usage.debit())

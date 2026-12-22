@@ -101,7 +101,7 @@ For record format version {format_version}; check each record's `format_version`
   tool retries count on the next attempt), `cache=hit` (`source_call_id` is the original), `retry=`.
 - **The body** lists metadata, then `error`, `partial_text` (truncated, filtered or rejected
   answer), `response` (answer as data), `prompt`, `requests` and `questions` (decisions) in order.
-  A `repair: true` request quotes the rejected answer and validation errors.
+  On a structured call each request's `outcome` is `accepted`, or `rejected` with its `errors`.
 - **A missing key** means the file predates the key, not that the value was null.
 - **`data:<type>;llmkit-elided,bytes=<n>,sha256=<hex>`** replaced an inline file over the
   sink's blob limit; `bytes` and `sha256` describe the decoded original.
@@ -188,7 +188,9 @@ def _repair_count(requests: object) -> int:
     reissue repeats the request it replaces, with the same flag and the same
     messages, so an entry whose messages equal the previous entry's is that
     reissue and is not counted again. Anything that is not a list of mappings
-    (a ``transform`` hook may rewrite ``requests``) counts what it can.
+    (a ``transform`` hook may rewrite ``requests``) counts what it can. An
+    entry's ``outcome`` is not consulted: this counts re-asks, and an exhausted
+    repair's last rejected round asked nothing more.
     """
     if not isinstance(requests, list):
         return 0
@@ -204,6 +206,29 @@ def _repair_count(requests: object) -> int:
             count += 1
         previous = messages
     return count
+
+
+def _written_requests(requests: object) -> object:
+    """``requests`` as written: every mapping entry carries an ``outcome`` key.
+
+    An entry without one (a send that was never judged, a lane that records no
+    outcome, a snapshot built by hand with the original four keys) is copied
+    with ``outcome: None`` added last, so the written keys keep their order and
+    the record's own entries are never changed. Anything that is not a list of
+    mappings (a ``transform`` hook may rewrite ``requests``) passes through.
+    Runs on the body as built, after any blob elision, so both write paths
+    agree.
+    """
+    if not isinstance(requests, list):
+        return requests
+    written: list[object] = []
+    for entry in cast("list[object]", requests):
+        mapping = cast("dict[object, object]", entry) if isinstance(entry, dict) else None
+        if mapping is not None and "outcome" not in mapping:
+            written.append({**mapping, "outcome": None})
+        else:
+            written.append(cast("object", entry))
+    return written
 
 
 def _error_type(error: object) -> str | None:
@@ -1186,7 +1211,7 @@ class LocalYamlLogSink:
             "partial_text": record.partial_text,
             "response": cast("object", record.response),
             "prompt": record.prompt,
-            "requests": record.requests,
+            "requests": _written_requests(record.requests),
             # Added after format 1 shipped, so last: a decision call's questions.
             "questions": record.questions,
         }
